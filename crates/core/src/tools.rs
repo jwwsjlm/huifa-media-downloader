@@ -750,9 +750,14 @@ async fn ffmpeg_release(
     } else {
         format!("tags/{version}")
     };
+    let api_repository = if repository == "BtbN/FFmpeg-Builds" {
+        "FFmpeg-Builds/FFmpeg-Builds"
+    } else {
+        repository
+    };
     let response = runtime_release_request(
         client,
-        &format!("https://api.github.com/repos/{repository}/releases/{release}"),
+        &format!("https://api.github.com/repos/{api_repository}/releases/{release}"),
     )
     .send()
     .await
@@ -1171,6 +1176,14 @@ fn release_asset_url(
             .as_str()
             .context("Runtime download URL is missing")?,
     )?;
+    // GitHub retained the old URLs when the FFmpeg build repository moved.
+    let repository = if repository == "BtbN/FFmpeg-Builds"
+        && url.path().starts_with("/FFmpeg-Builds/FFmpeg-Builds/")
+    {
+        "FFmpeg-Builds/FFmpeg-Builds"
+    } else {
+        repository
+    };
     anyhow::ensure!(
         url.scheme() == "https"
             && url.host_str() == Some("github.com")
@@ -2153,6 +2166,30 @@ mod tests {
             assert!(release_asset(&release(url), repository, "ffmpeg-osx-arm64", false).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn ffmpeg_release_assets_accept_the_transferred_repository_for_the_exact_tag() {
+        let name = "ffmpeg-master-latest-linux64-gpl.tar.xz";
+        let release = |repository, tag| json!({"tag_name":"latest","assets":[{"name":name,"browser_download_url":format!("https://github.com/{repository}/releases/download/{tag}/{name}")} ]});
+        let expected = "BtbN/FFmpeg-Builds";
+        for repository in [expected, "FFmpeg-Builds/FFmpeg-Builds"] {
+            assert!(
+                release_asset_url(&release(repository, "latest"), expected, name, false).is_ok()
+            );
+            assert!(
+                release_asset_url(&release(repository, "other"), expected, name, false).is_err()
+            );
+        }
+        assert!(
+            release_asset_url(
+                &release("other/FFmpeg-Builds", "latest"),
+                expected,
+                name,
+                false
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
