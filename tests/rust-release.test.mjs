@@ -105,12 +105,23 @@ test('native desktop packages stage all supported CPU architectures and signed M
   }
 });
 
-test('publication creates or resumes a draft and leaves published assets unchanged', () => {
+function releaseFixture(root) {
+  const folder = join(root, 'rust-release-assets');
+  mkdirSync(folder); mkdirSync(join(root, 'release-notes'));
+  writeFileSync(join(root, 'release-notes/2.1.3.md'), 'Verified build\n');
+  for (const cpu of ['x64', 'arm64']) {
+    const portable = join(folder, `HuifaDownloader-2.1.3-windows-${cpu}-portable.zip`);
+    writeFileSync(portable, 'fixture portable');
+    writeFileSync(portable + '.sig', 'dGVzdA==\n');
+    writeFileSync(join(folder, `HuifaDownloader-2.1.3-macos-${cpu}.dmg`), 'disk image');
+  }
+  return folder;
+}
+
+test('publication resumes either draft path after interruption at every upload boundary', () => {
   const root = mkdtempSync(join(tmpdir(), 'huifa-publication-'));
   try {
-    const folder = join(root, 'rust-release-assets');
-    mkdirSync(folder); mkdirSync(join(root, 'release-notes'));
-    writeFileSync(join(root, 'release-notes/2.1.3.md'), 'Verified build\n');
+    const folder = releaseFixture(root);
     const platforms = {};
     for (const [platform, target] of Object.entries(updatePlatforms)) {
       const filename = `HuifaDownloader-2.1.3-${target.suffix}${target.extension}`;
@@ -120,13 +131,7 @@ test('publication creates or resumes a draft and leaves published assets unchang
     }
     writeFileSync(join(folder, 'rust-updates.json'), JSON.stringify({ version: '2.1.3', platforms }));
     writeFileSync(join(folder, 'SHA256SUMS'), 'verified fixture checksums');
-    writeFileSync(join(folder, 'HuifaDownloader-2.1.3-windows-x64-portable.zip'), 'fixture portable');
-    writeFileSync(join(folder, 'HuifaDownloader-2.1.3-windows-x64-portable.zip.sig'), 'dGVzdA==\n');
-    writeFileSync(join(folder, 'HuifaDownloader-2.1.3-windows-arm64-portable.zip'), 'fixture portable');
-    writeFileSync(join(folder, 'HuifaDownloader-2.1.3-windows-arm64-portable.zip.sig'), 'dGVzdA==\n');
-    for (const suffix of ['macos-x64', 'macos-arm64']) writeFileSync(join(folder, `HuifaDownloader-2.1.3-${suffix}.dmg`), 'disk image');
-    for (const existing of [false, true]) {
-      const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
         import assert from 'node:assert/strict';
         import cp from 'node:child_process';
         import { syncBuiltinESMExports } from 'node:module';
@@ -134,8 +139,7 @@ test('publication creates or resumes a draft and leaves published assets unchang
         import { basename } from 'node:path';
         import { createHash } from 'node:crypto';
         const draft = () => ({ databaseId: 123, draft: true, body: 'Verified build', assets: [] });
-        let release = process.env.HUIFA_TEST_DRAFT === 'true' ? draft() : null;
-        let created = 0, uploaded = 0, published = 0;
+        let release, created, published, interruptAfter;
         const ok = value => ({ status: 0, stdout: JSON.stringify(value), stderr: '' });
         cp.spawnSync = (executable, args) => {
           assert.equal(executable, 'gh');
@@ -153,40 +157,52 @@ test('publication creates or resumes a draft and leaves published assets unchang
               assert.match(release.body, /macos-arm64\.dmg/);
               created++; return ok(null);
             }
+            if (release.draft && release.assets.length === interruptAfter) {
+              interruptAfter = null;
+              return { status: 1, stdout: '', stderr: 'fixture interruption' };
+            }
             if (args[1] === 'upload') {
               assert(release.draft);
               const bytes = readFileSync(args[3]);
-              release.assets.push({ name: basename(args[3]), size: bytes.length, digest: 'sha256:' + createHash('sha256').update(bytes).digest('hex') });
-              uploaded++; return ok(null);
+              const name = basename(args[3]);
+              assert(!release.assets.some(asset => asset.name === name));
+              release.assets.push({ name, size: bytes.length, digest: 'sha256:' + createHash('sha256').update(bytes).digest('hex') });
+              return ok(null);
             }
             if (args[1] === 'edit') { assert(release.draft); release.draft = false; published++; return ok(null); }
           }
           assert.fail('Unexpected GitHub operation: ' + args.join(' '));
         };
         syncBuiltinESMExports();
-        await import(process.env.HUIFA_TEST_SCRIPT + '?first');
-        await import(process.env.HUIFA_TEST_SCRIPT + '?retry');
-        assert.equal(created, process.env.HUIFA_TEST_DRAFT === 'true' ? 0 : 1);
-        assert.equal(uploaded, 20); assert.equal(published, 1); assert.equal(release.draft, false);
-      `], {
-        cwd: root, encoding: 'utf8', env: { ...process.env, GITHUB_REPOSITORY: 'owner/repo', RELEASE_VERSION: '2.1.3', RELEASE_SHA: 'a'.repeat(40), HUIFA_TEST_DRAFT: String(existing), HUIFA_TEST_SCRIPT: new URL('../scripts/publish-rust-release.mjs', import.meta.url).href },
-      });
-      assert.equal(result.status, 0, result.stderr);
-    }
+        for (const existing of [false, true]) {
+          for (let completedUploads = 0; completedUploads <= 20; completedUploads++) {
+            release = existing ? draft() : null;
+            created = 0; published = 0; interruptAfter = completedUploads;
+            const run = attempt => import(process.env.HUIFA_TEST_SCRIPT + '?' + [existing, completedUploads, attempt].join('-'));
+            await assert.rejects(run('interrupted'), /fixture interruption/);
+            assert(release.draft);
+            assert.equal(release.assets.length, completedUploads);
+            const prefix = structuredClone(release.assets);
+            await run('resumed');
+            await run('retry');
+            assert.deepEqual(release.assets.slice(0, completedUploads), prefix);
+            assert.equal(release.assets.length, 20);
+            assert.equal(created, existing ? 0 : 1);
+            assert.equal(published, 1);
+            assert.equal(release.draft, false);
+          }
+        }
+    `], {
+      cwd: root, encoding: 'utf8', env: { ...process.env, GITHUB_REPOSITORY: 'owner/repo', RELEASE_VERSION: '2.1.3', RELEASE_SHA: 'a'.repeat(40), HUIFA_TEST_SCRIPT: new URL('../scripts/publish-rust-release.mjs', import.meta.url).href },
+    });
+    assert.equal(result.status, 0, result.stderr);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('update files keep the build commit date and identical bytes on retry', () => {
   const root = mkdtempSync(join(tmpdir(), 'huifa-update-retry-'));
   try {
-    const folder = join(root, 'rust-release-assets');
-    mkdirSync(folder); mkdirSync(join(root, 'release-notes'));
-    writeFileSync(join(root, 'release-notes/2.1.3.md'), 'Verified build\n');
-    writeFileSync(join(folder, 'HuifaDownloader-2.1.3-windows-x64-portable.zip'), 'fixture portable');
-    writeFileSync(join(folder, 'HuifaDownloader-2.1.3-windows-x64-portable.zip.sig'), 'dGVzdA==\n');
-    writeFileSync(join(folder, 'HuifaDownloader-2.1.3-windows-arm64-portable.zip'), 'fixture portable');
-    writeFileSync(join(folder, 'HuifaDownloader-2.1.3-windows-arm64-portable.zip.sig'), 'dGVzdA==\n');
-    for (const suffix of ['macos-x64', 'macos-arm64']) writeFileSync(join(folder, `HuifaDownloader-2.1.3-${suffix}.dmg`), 'disk image');
+    const folder = releaseFixture(root);
     for (const [platform, target] of Object.entries(updatePlatforms)) {
       const filename = `HuifaDownloader-2.1.3-${target.suffix}${target.extension}`;
       writeFileSync(join(folder, filename), 'fixture installer');
@@ -208,6 +224,8 @@ test('update files keep the build commit date and identical bytes on retry', () 
     const sums = readFileSync(join(folder, 'SHA256SUMS'), 'utf8');
     assert(sums.includes('HuifaDownloader-2.1.3-windows-x64-portable.zip\n'));
     assert.equal(JSON.parse(manifest).pub_date, '2026-10-14T04:54:13.000Z');
+    env.GIT_AUTHOR_DATE = env.GIT_COMMITTER_DATE = '2026-10-15T12:00:00+07:00';
+    run('git', ['-c', 'user.name=Release test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'new head']);
     run(process.execPath, [script]);
     assert.equal(readFileSync(join(folder, 'rust-updates.json'), 'utf8'), manifest);
     assert.equal(readFileSync(join(folder, 'SHA256SUMS'), 'utf8'), sums);
