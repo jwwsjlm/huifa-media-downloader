@@ -391,12 +391,7 @@ mod tests {
     async fn thumbnail_candidates_fall_back_without_repeating_urls_or_sharing_headers() -> Result<()>
     {
         let temp = tempfile::tempdir()?;
-        let app = crate::App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = crate::App::open(crate::tests::test_config(temp.path(), "downloads")).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let proxy = format!("http://{}", listener.local_addr()?);
         let expected = png();
@@ -470,12 +465,7 @@ mod tests {
     #[tokio::test]
     async fn thumbnail_fallbacks_share_one_deadline_and_stop_when_cancelled() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = crate::App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = crate::App::open(crate::tests::test_config(temp.path(), "downloads")).await?;
         let task = crate::tests::paused_task(Default::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
@@ -556,12 +546,7 @@ mod tests {
     async fn preview_is_local_and_uses_frozen_cookie_proxy_and_extractor_headers()
     -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = crate::App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = crate::App::open(crate::tests::test_config(temp.path(), "downloads")).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let proxy = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(async move {
@@ -631,12 +616,7 @@ mod tests {
     #[tokio::test]
     async fn missing_or_invalid_images_do_not_create_preview_files() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = crate::App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = crate::App::open(crate::tests::test_config(temp.path(), "downloads")).await?;
         let task = crate::tests::paused_task(Default::default());
         assert!(
             cache_preview(&app, &task, &json!({}), &CancellationToken::new())

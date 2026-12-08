@@ -374,12 +374,7 @@ mod tests {
     #[tokio::test]
     async fn conflicts_require_confirmation_and_transfer_ownership_only_on_commit() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let _network = app.metadata.clone().acquire_many_owned(3).await?;
         let mut old = crate::tests::paused_task(Default::default());
         old.title = "Same title".into();
@@ -473,12 +468,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_reservations_detect_shared_sidecars_before_transfer() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let mut first = crate::tests::paused_task(Default::default());
         first.title = "same".into();
         first.options.organize_task_folder = false;
@@ -510,12 +500,7 @@ mod tests {
     async fn overwrite_rejects_active_family_with_a_different_extension() -> Result<()> {
         for publication_only in [false, true] {
             let root = tempfile::tempdir()?;
-            let app = App::open(crate::AppConfig {
-                data_dir: root.path().join("data"),
-                download_dir: root.path().join("output"),
-                tool_dir: None,
-            })
-            .await?;
+            let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
             let target = app.download_directory().join("same.webm");
             std::fs::write(&target, b"active result")?;
             let mut active = crate::tests::paused_task(Default::default());

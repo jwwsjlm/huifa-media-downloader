@@ -367,16 +367,26 @@ pub(crate) fn freeze(app: &App) -> Result<HashMap<String, PathBuf>> {
         std::fs::read(destination.join("manifest.json"))? == manifest,
         "Existing frozen runtime set differs"
     );
-    let mut paths = HashMap::new();
+    let mut paths: HashMap<String, PathBuf> = HashMap::new();
     for name in sources.keys().filter(|name| !ffmpeg_dll(name)) {
         let path = destination.join(executable(name)).canonicalize()?;
-        validate_frozen(app, &path, name)?;
+        let verified_libraries = paths.get("ffmpeg").and_then(|path| path.parent());
+        validate_frozen_payload(app, &path, name, verified_libraries)?;
         paths.insert(name.clone(), path);
     }
     Ok(paths)
 }
 
 pub(crate) fn validate_frozen(app: &App, path: &Path, name: &str) -> Result<()> {
+    validate_frozen_payload(app, path, name, None)
+}
+
+fn validate_frozen_payload(
+    app: &App,
+    path: &Path,
+    name: &str,
+    verified_libraries: Option<&Path>,
+) -> Result<()> {
     anyhow::ensure!(
         matches!(name, "yt-dlp" | "ffmpeg" | "ffprobe" | "deno" | "qjs"),
         "Unknown frozen runtime"
@@ -405,7 +415,7 @@ pub(crate) fn validate_frozen(app: &App, path: &Path, name: &str) -> Result<()> 
         hashes.get(name) == Some(&file_digest(&path)?),
         "Frozen {name} runtime checksum mismatch; restore its saved tool version before retrying"
     );
-    if matches!(name, "ffmpeg" | "ffprobe") {
+    if matches!(name, "ffmpeg" | "ffprobe") && verified_libraries != Some(directory) {
         for (filename, digest) in &hashes {
             if ffmpeg_dll(filename) {
                 anyhow::ensure!(
@@ -740,14 +750,14 @@ async fn ffmpeg_release(
     } else {
         format!("tags/{version}")
     };
-    let response = client
-        .get(format!(
-            "https://api.github.com/repos/{repository}/releases/{release}"
-        ))
-        .send()
-        .await
-        .map_err(|error| error.without_url())
-        .context("Cannot query official FFmpeg release")?;
+    let response = runtime_release_request(
+        client,
+        &format!("https://api.github.com/repos/{repository}/releases/{release}"),
+    )
+    .send()
+    .await
+    .map_err(|error| error.without_url())
+    .context("Cannot query official FFmpeg release")?;
     anyhow::ensure!(
         response.status().is_success(),
         "Cannot query official FFmpeg release: HTTP {}",
@@ -828,6 +838,19 @@ fn runtime_client(proxy: &str) -> Result<reqwest::Client> {
         builder = builder.proxy(reqwest::Proxy::all(proxy)?);
     }
     Ok(builder.build()?)
+}
+
+fn runtime_release_request(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+    let request = client.get(url);
+    #[cfg(test)]
+    if url.starts_with("https://api.github.com/repos/")
+        && let Ok(token) = std::env::var("GH_TOKEN")
+        && !token.is_empty()
+    {
+        // Native acceptance uses the CI API quota for official release metadata.
+        return request.bearer_auth(token);
+    }
+    request
 }
 
 fn asset_name(name: &str, platform: &str) -> Result<&'static str> {
@@ -1237,6 +1260,18 @@ fn installed_ffmpeg(app: &App) -> Result<Value> {
     Ok(current["_ffmpeg"].clone())
 }
 
+async fn probe_synced_executable<T, F, Fut>(path: &Path, probe: F) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    probe().await
+}
+
 async fn update_inner(
     app: &App,
     name: &str,
@@ -1288,8 +1323,7 @@ async fn update_inner(
             let digest = checksum_for(&sums, initial_asset_name)?;
             json!({"assets":[{"name":initial_asset_name,"digest":format!("sha256:{digest}"),"browser_download_url":format!("{base}/{initial_asset_name}")}]})
         } else {
-            let response = client
-                .get(release_url)
+            let response = runtime_release_request(&client, release_url)
                 .send()
                 .await
                 .map_err(|e| e.without_url())
@@ -1377,21 +1411,14 @@ async fn update_inner(
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
         }
         // Sync before execution; exiting runtime children can still hold Linux text mappings.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)?
-            .sync_all()?;
-        let version = crate::process::run(
-            &path,
-            &[if tool == "ffmpeg" || tool == "ffprobe" {
-                "-version".into()
-            } else {
-                "--version".into()
-            }],
-            None,
-            &app.shutdown_token,
-            None,
-        )
+        let version_args = [if tool == "ffmpeg" || tool == "ffprobe" {
+            "-version".into()
+        } else {
+            "--version".into()
+        }];
+        let version = probe_synced_executable(&path, || {
+            crate::process::run(&path, &version_args, None, &app.shutdown_token, None)
+        })
         .await?;
         if group == "ffmpeg" {
             tested_versions.insert(
@@ -2010,6 +2037,41 @@ pub(crate) fn mime(path: &Path) -> &'static str {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn runtime_probe_starts_only_after_sync_succeeds_for_every_payload_size() -> Result<()> {
+        use std::cell::Cell;
+
+        let directory = tempfile::tempdir()?;
+        for size in (0..=20)
+            .map(|power| 1usize << power)
+            .chain([0, 127, 4095, 4097])
+        {
+            let path = directory.path().join("runtime");
+            std::fs::write(&path, vec![b'x'; size])?;
+            let probed = Cell::new(false);
+            let observed = probe_synced_executable(&path, || async {
+                probed.set(true);
+                assert_eq!(std::fs::metadata(&path)?.len(), size as u64);
+                Ok(size)
+            })
+            .await?;
+            assert_eq!(observed, size);
+            assert!(probed.get(), "probe did not run for {size} bytes");
+        }
+
+        let probed = Cell::new(false);
+        assert!(
+            probe_synced_executable(directory.path(), || async {
+                probed.set(true);
+                Ok(())
+            })
+            .await
+            .is_err()
+        );
+        assert!(!probed.get(), "probe ran after executable sync failed");
+        Ok(())
+    }
+
     #[test]
     fn native_payload_matches_the_target_cpu() {
         let mut pe = vec![0; 128];
@@ -2150,12 +2212,19 @@ mod tests {
             validate_frozen(&app, &old[name], name)?;
             validate_frozen(&app, &new[name], name)?;
         }
-        let before = std::fs::read(&old["ffmpeg"])?;
-        std::fs::write(bundled.join(executable("ffmpeg")), b"mutable update")?;
-        assert_eq!(std::fs::read(&old["ffmpeg"])?, before);
+        let probe = std::fs::read(&new["ffprobe"])?;
+        std::fs::write(&new["ffprobe"], b"changed probe")?;
+        assert!(freeze(&app).unwrap_err().to_string().contains("ffprobe"));
+        std::fs::write(&new["ffprobe"], probe)?;
         if cfg!(windows) {
             let dll = new["ffmpeg"].parent().unwrap().join("avcodec-63.dll");
             std::fs::write(&dll, b"MZtampered DLL")?;
+            assert!(
+                freeze(&app)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("DLL checksum")
+            );
             assert!(validate_frozen(&app, &new["ffmpeg"], "ffmpeg").is_err());
             assert!(validate_frozen(&app, &new["ffprobe"], "ffprobe").is_err());
             std::fs::remove_file(&dll)?;
@@ -2167,6 +2236,9 @@ mod tests {
                 .contains("DLL is missing or unreadable: avcodec-63.dll")
             );
         }
+        let before = std::fs::read(&old["ffmpeg"])?;
+        std::fs::write(bundled.join(executable("ffmpeg")), b"mutable update")?;
+        assert_eq!(std::fs::read(&old["ffmpeg"])?, before);
         app.shutdown().await?;
         Ok(())
     }
@@ -2505,12 +2577,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_update_arguments_do_not_change_the_installed_tools() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: directory.path().join("data"),
-            download_dir: directory.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(directory.path(), "downloads")).await?;
         let tools = app.config.data_dir.join("tools");
         std::fs::create_dir_all(&tools)?;
         let pointer = tools.join("current.json");
@@ -2643,12 +2710,7 @@ mod tests {
     #[tokio::test]
     async fn ffmpeg_metadata_is_atomic_with_paths_and_ignored_by_cache_cleanup() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let directory = app.config.data_dir.join("tools");
         let installed = directory.join("ffmpeg-1111111111111111");
         let obsolete = directory.join("ffmpeg-2222222222222222");

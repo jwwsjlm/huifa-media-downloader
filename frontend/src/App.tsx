@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type Dispatch } from 'react';
 import { host } from './transport';
-import { useApp, type Action, type AppState, type ViewState } from './state';
+import { useApp, type Action, type AppState } from './state';
 import { localeFor, translate, type Translate } from './i18n';
 import { Badge, Button, Check, Empty, Field, Heading, Icon, Modal, Thumbnail } from './components';
 import { VirtualList } from './VirtualList';
@@ -11,7 +11,7 @@ import { AppUpdateDialog, AppUpdatePanel, useAppUpdate, type AppUpdateController
 import { useRuntimeUpdates } from './RuntimeUpdates';
 import { SiteSupport } from './SiteSupport';
 import { McpSettings } from './McpSettings';
-import { AddDialog } from './AddDialog';
+import { AddDialog, queueDownloads } from './AddDialog';
 import { downloadLinks, singleVideoLink } from './links';
 import { newRequestId } from './requestId';
 import { explainError } from './errors';
@@ -22,7 +22,7 @@ import { DestinationDialog } from './DestinationDialog';
 import { CompressionDialog } from './CompressionDialog';
 import { useMediaAvailability, type MediaAvailability } from './useMediaAvailability';
 import { startStateSync, type StateSyncController } from './stateSync';
-import type { AddReport, CollectionEntry, CollectionProbe, CoreEvent, DownloadOptions, Json, Media, MediaInfo, Page, ReleaseStatus, Session, Snapshot, Task, Tool } from './types';
+import type { AddReport, CollectionEntry, CollectionProbe, CoreEvent, DownloadOptions, Json, Media, MediaInfo, Page, ReleaseStatus, Snapshot, Task, Tool } from './types';
 
 export type Run = (operation: () => Promise<unknown>) => void;
 type Dialog = { kind: 'options' } | { kind: 'destination'; task: Task } | { kind: 'requirements'; task: Task } | { kind: 'add'; urls: string[]; options: DownloadOptions; entries: CollectionEntry[]; selectItems: boolean } | { kind: 'delete'; task: Task } | { kind: 'deleteBatch'; tasks: Task[] } | { kind: 'convert'; task: Task } | { kind: 'compress'; task: Task } | { kind: 'logs'; task: Task } | { kind: 'cover'; media: Media };
@@ -36,7 +36,7 @@ export function App() {
   const runtimeUpdates = useRuntimeUpdates(Boolean(host.desktop && authenticated && state.loaded && !updateStopped), state.tools, String(state.settings.ffmpegMode || 'compatibility'));
   const [message, setMessage] = useState(''); const [dialog, setDialog] = useState<Dialog | null>(null);
   const [adding, setAdding] = useState(''); const addingRef = useRef(false);
-  const addingOperation = useRef<{ cancelled: boolean; requestId: string } | null>(null);
+  const addingOperation = useRef<{ cancelled: boolean; requestId: string; pendingBatch: boolean } | null>(null);
   const [batchReport, setBatchReport] = useState<AddReport | null>(null);
   const [pendingBatches, setPendingBatches] = useState<AddReport[]>([]);
   const conflictShown = useRef(new Set<string>());
@@ -46,7 +46,7 @@ export function App() {
     const task = state.taskIds.map(id => state.tasks[id]).find(task => task.destinationConflict && ['failed','processing_failed'].includes(task.status) && !conflictShown.current.has(task.id));
     if (task) { conflictShown.current.add(task.id); setDialog({ kind: 'destination', task }); }
   }, [state.taskChangeVersion, dialog, batchReport]);
-  const cancelAdding = () => { const operation = addingOperation.current; if (!operation) return; operation.cancelled = true; void host.command('probe.cancel', { id: operation.requestId }).catch(() => {}); setAdding(translateRef.current('正在取消…', 'Cancelling…')); };
+  const cancelAdding = () => { const operation = addingOperation.current; if (!operation) return; operation.cancelled = true; void host.command('probe.cancel', { id: operation.requestId, ...(operation.pendingBatch ? { pendingBatch: true } : {}) }).catch(() => {}); setAdding(translateRef.current('正在取消…', 'Cancelling…')); };
   const [release, setRelease] = useState<ReleaseStatus | null>(null); const [releaseBusy, setReleaseBusy] = useState(false); const [releaseError, setReleaseError] = useState('');
   const releaseChecked = useRef(false);
   const checkRelease = useCallback(async () => { setReleaseBusy(true); setReleaseError(''); try { setRelease(await host.releaseStatus()); } catch (reason) { setReleaseError(String(reason)); } finally { setReleaseBusy(false); } }, []);
@@ -121,9 +121,16 @@ export function App() {
   const quality = state.view.quality;
   const options = useMemo(() => { const saved = { ...defaults, ...state.settings.downloadOptions }; return quality === null ? saved : { ...saved, ...automaticQuality(saved, quality) }; }, [state.settings.downloadOptions, quality]);
   const setQuality = useCallback((quality: string | null) => dispatch({ type: 'view', patch: { quality } }), [dispatch]);
+  const reportAdded = useCallback((report: AddReport) => {
+    const existing = report.results.find(result => result.action === 'existing');
+    dispatch({ type: 'view', patch: { urls: report.issues?.map(issue => issue.url).join('\n') || '', ...(existing ? { taskSelection: existing.id } : {}) } });
+    if (report.issues?.length || report.cancelled) setBatchReport(report);
+    if (report.ids.length) setPendingBatches(current => [...current, { ids: [...new Set(report.ids)], results: report.results }]);
+    setMessage(existing ? existing.status === 'paused' ? t('该任务已暂停，可在任务详情中继续。', 'This task is paused. Resume it from task details.') : t(`该任务已存在：${statusLabel(existing.status,t)}，不会重复下载。`, `This task already exists: ${statusLabel(existing.status,t)}. No duplicate was added.`) : t('任务已加入下载队列', 'Tasks added to the download queue'));
+  }, [dispatch, t]);
   const add = useCallback((urls: string[], clipboard = false) => {
     if (addingRef.current) return false;
-    const operation = { cancelled: false, requestId: newRequestId() };
+    const operation = { cancelled: false, requestId: newRequestId(), pendingBatch: false };
     addingRef.current = true;
     addingOperation.current = operation; setBatchReport(null);
     setAdding(clipboard ? t('读取剪贴板…', 'Reading clipboard…') : t('识别链接…', 'Checking links…'));
@@ -149,21 +156,14 @@ export function App() {
         if (!distinct.length) { setBatchReport({ ids: [], results: [], issues }); return; }
         if (collection && options.collectionMode !== 'all' || options.contentMode === 'manual') { setDialog({ kind: 'add', urls: distinct.map(entry => entry.url), entries: [...distinct, ...issues.map(issue => ({ ...issue, title: issue.url, available: false }))], options, selectItems: collection && options.collectionMode !== 'all' }); return; }
         setAdding(t('加入队列中…', 'Adding to queue…'));
-        const results: AddReport['results'] = []; const ids: string[] = [];
-        for (const entry of distinct) {
-          if (operation.cancelled) break;
-          try { const report = await host.command<AddReport>('tasks.add', { urls: [entry.url], options: commandOptions({ ...options, collectionMode: 'single' }), report: true }); if (report?.results) { results.push(...report.results); ids.push(...report.ids); } }
-          catch (reason) { issues.push({ url: entry.url, error: String(reason) }); }
-        }
-        const existing = results.find(result => result.action === 'existing');
-        dispatch({ type: 'view', patch: { urls: issues.map(issue => issue.url).join('\n'), ...(existing ? { taskSelection: existing.id } : {}) } });
-        if (issues.length || operation.cancelled) setBatchReport({ ids, results, issues, cancelled: operation.cancelled });
-        if (ids.length) setPendingBatches(current => [...current, { ids: [...new Set(ids)], results }]);
-        setMessage(existing ? existing.status === 'paused' ? t('该任务已暂停，可在任务详情中继续。', 'This task is paused. Resume it from task details.') : t(`该任务已存在：${statusLabel(existing.status,t)}，不会重复下载。`, `This task already exists: ${statusLabel(existing.status,t)}. No duplicate was added.`) : t('任务已加入下载队列', 'Tasks added to the download queue'));
+        operation.pendingBatch = distinct.length > 1;
+        const planOptions = { ...options, collectionMode: 'single' };
+        const report = await queueDownloads(distinct.map(({ url }) => ({ url, options: planOptions })), issues, operation.requestId, () => operation.cancelled);
+        reportAdded({ ...report, cancelled: operation.cancelled || report.cancelled });
       } finally { if (addingOperation.current === operation) { addingRef.current = false; setAdding(''); addingOperation.current = null; } }
     });
     return true;
-  }, [options, run, t, dispatch]);
+  }, [options, run, t, reportAdded]);
   const clipboardSeen = useRef(new Set<string>()); const clipboardReading = useRef(false);
   const clipboardImport = useRef({ add, blocked: false }); clipboardImport.current = { add, blocked: Boolean(dialog || batchReport || updateStopped) };
   useEffect(() => {
@@ -243,7 +243,7 @@ export function App() {
       <div className="status-breakdown" role="group" aria-label={t('任务状态明细', 'Task status breakdown')}>{taskStatusDetails.map(status => <button type="button" key={status} className={`status-count status-filter ${taskSummary.counts[status] ? statusTone(status) : ''}`} aria-pressed={state.view.page === 'downloads' && state.view.taskStatus === status} title={t(`查看${statusLabel(status, t)}的任务`, `Show ${statusLabel(status, t).toLowerCase()} tasks`)} onClick={() => { navigate('downloads'); dispatch({ type: 'view', patch: { taskStatus: status } }); }}>{`${statusLabel(status, t)} ${taskSummary.counts[status]}`}</button>)}{taskSummary.other > 0 && <span className="status-count">{t(`其他 ${taskSummary.other}`, `Other ${taskSummary.other}`)}</span>}</div>
       {(error || message) && <div className="toasts" aria-live="polite"><div className={`toast ${error ? 'danger' : ''}`}><span role={error ? 'alert' : 'status'}>{error ? explainError(error, t) : message}</span><Button icon="close" tone="icon-only" aria-label={t('关闭提示', 'Dismiss message')} onClick={() => { setError(''); setMessage(''); }} /></div></div>}
     </footer>
-    {dialog?.kind === 'add' && <AddDialog urls={dialog.urls} options={dialog.options} initialEntries={dialog.entries} selectItems={dialog.selectItems} t={t} run={run} close={() => setDialog(null)} added={report => { const existing = report?.results.find(result => result.action === 'existing'); dispatch({ type: 'view', patch: { urls: report?.issues?.map(issue => issue.url).join('\n') || '', ...(existing ? { taskSelection: existing.id } : {}) } }); if (report?.issues?.length || report?.cancelled) setBatchReport(report); if (report?.ids.length) setPendingBatches(current => [...current, { ids: [...new Set(report.ids)], results: report.results }]); setDialog(null); setMessage(existing ? existing.status === 'paused' ? t('该任务已暂停，可在任务详情中继续。', 'This task is paused. Resume it from task details.') : t(`该任务已存在：${statusLabel(existing.status,t)}，不会重复下载。`, `This task already exists: ${statusLabel(existing.status,t)}. No duplicate was added.`) : t('任务已加入下载队列', 'Tasks added to the download queue')); }} />}
+    {dialog?.kind === 'add' && <AddDialog urls={dialog.urls} options={dialog.options} initialEntries={dialog.entries} selectItems={dialog.selectItems} t={t} run={run} close={() => setDialog(null)} added={report => { setDialog(null); reportAdded(report); }} />}
     {dialog?.kind === 'requirements' && <RequirementsDialog task={dialog.task} t={t} close={() => setDialog(null)} restarted={() => { setDialog(null); setMessage(t('已按调整后的要求重新加入任务', 'Task restarted with the adjusted requirements')); }} />}
     {dialog?.kind === 'destination' && <DestinationDialog task={state.tasks[dialog.task.id] || dialog.task} t={t} close={() => setDialog(null)} />}
     {batchReport && !dialog && <Modal title={t('批量结果', 'Batch results')} t={t} close={() => setBatchReport(null)} footer={<Button onClick={() => setBatchReport(null)}>{t('关闭', 'Close')}</Button>}><p>{t(`已加入或定位 ${batchReport.results.length} 项任务，${batchReport.issues?.length || 0} 项异常或待处理。`, `${batchReport.results.length} tasks added or located, ${batchReport.issues?.length || 0} issues or decisions needed.`)}</p>{batchReport.cancelled && <p className="notice">{t('已取消剩余识别和添加，已创建的任务继续执行。', 'Remaining checks and additions were cancelled. Created tasks keep running.')}</p>}{batchReport.issues?.map((issue, index) => <p className="notice danger break-text" key={`${issue.url}-${index}`}><strong>{issue.url}</strong><br />{explainError(issue.error, t)}</p>)}</Modal>}

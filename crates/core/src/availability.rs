@@ -233,12 +233,7 @@ mod tests {
     #[tokio::test]
     async fn checks_only_requested_database_media_without_mutating_records() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "downloads")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.status = "completed".into();
         let path = app.download_directory().join("saved.mkv");

@@ -650,11 +650,7 @@ mod tests {
     async fn uploads_release_and_orphan_cleanup_preserve_active_and_exported_images() -> Result<()>
     {
         let root = tempfile::tempdir()?;
-        let config = crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(root.path(), "output");
         let app = App::open(config.clone()).await?;
         let image = DynamicImage::new_rgb8(2, 2);
         let upload = app.store_cover_upload("upload.png", &image)?;
@@ -728,12 +724,7 @@ mod tests {
     -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         app.command("settings.save", json!({"settings":{"aiApiKey":"saved-fixture-key","aiModel":"keep-model","appearanceTheme":"light"}})).await?;
         let before = app.db.settings()?;
         for (status, body, declared, expected) in [
@@ -791,12 +782,7 @@ mod tests {
     async fn model_discovery_times_out_without_losing_the_saved_model() -> Result<()> {
         use tokio::io::AsyncReadExt;
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(async move {
@@ -828,12 +814,7 @@ mod tests {
             sync::oneshot,
         };
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let task = crate::tests::paused_task(HashMap::new());
         app.db.insert_task(&task)?;
         let png = png_bytes(&DynamicImage::new_rgb8(2, 2))?;

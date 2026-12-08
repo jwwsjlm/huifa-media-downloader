@@ -34,7 +34,7 @@ describe('download option boundary', () => {
     expect(saved.formatId).toBe('old');
   });
   it('shows readable choice labels without changing submitted ids', () => {
-    const t = (zh: string, en: string) => en;
+    const t = (_zh: string, en: string) => en;
     expect(optionLabel('best', t)).toBe('Best match');
     expect(optionLabel('auto', t)).toBe('Automatic');
     const field = optionGroups.flatMap(group => group.fields).find(value => value.key === 'compatibilityTarget');

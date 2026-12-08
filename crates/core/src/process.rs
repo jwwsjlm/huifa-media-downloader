@@ -1104,12 +1104,7 @@ mod tests {
     #[tokio::test]
     async fn bounded_metadata_journal_keeps_utf8_and_complete_diagnostics() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = crate::App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = crate::App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         let payload = format!("{}中文", "x".repeat(8191));
@@ -1143,14 +1138,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inventory_and_metadata_limits_apply_to_original_utf8_bytes() -> Result<()> {
+        for value in ["simple inventory", "é", "中文", "🎬".repeat(3000).as_str()] {
+            let payload = value.as_bytes();
+            for legacy in [true, false] {
+                assert_eq!(
+                    read_limited_output(
+                        payload,
+                        payload.len(),
+                        CancellationToken::new(),
+                        legacy,
+                        None
+                    )
+                    .await?,
+                    value,
+                );
+                let result = read_limited_output(
+                    payload,
+                    payload.len() - 1,
+                    CancellationToken::new(),
+                    legacy,
+                    None,
+                )
+                .await;
+                assert!(result.unwrap_err().to_string().contains("byte limit"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_inventory_text_decodes_without_relaxing_structured_metadata() -> Result<()> {
+        use windows_sys::Win32::Globalization::{
+            CP_ACP, CP_UTF8, GetACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
+        };
+
+        if unsafe { GetACP() } == CP_UTF8 {
+            return Ok(());
+        }
+        let mut legacy_samples = 0;
+        for value in [
+            "café",
+            "Köln",
+            "Česko",
+            "Ελληνικά",
+            "кино",
+            "עברית",
+            "العربية",
+            "ไทย",
+            "中文",
+            "かな",
+            "한글",
+        ] {
+            let wide: Vec<_> = value.encode_utf16().collect();
+            let mut bytes = [0; 64];
+            let mut used_default = 0;
+            let length = unsafe {
+                WideCharToMultiByte(
+                    CP_ACP,
+                    WC_NO_BEST_FIT_CHARS,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    bytes.as_mut_ptr(),
+                    bytes.len() as i32,
+                    std::ptr::null(),
+                    &mut used_default,
+                )
+            };
+            if length <= 0
+                || used_default != 0
+                || std::str::from_utf8(&bytes[..length as usize]).is_ok()
+            {
+                continue;
+            }
+            let payload = &bytes[..length as usize];
+            assert_eq!(
+                read_limited_output(payload, payload.len(), CancellationToken::new(), true, None)
+                    .await?,
+                value
+            );
+            assert!(
+                read_limited_output(
+                    payload,
+                    payload.len(),
+                    CancellationToken::new(),
+                    false,
+                    None
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                read_limited_output(
+                    payload,
+                    payload.len() - 1,
+                    CancellationToken::new(),
+                    true,
+                    None
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("byte limit")
+            );
+            legacy_samples += 1;
+        }
+        assert!(
+            legacy_samples > 0,
+            "No representable legacy text for the active Windows code page"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn oversized_lines_are_bounded_and_the_original_journal_remains_complete() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = crate::App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = crate::App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         let payload = format!(
@@ -1245,99 +1349,20 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "opt-in isolated Windows process resource cycles; requires HUIFA_RESOURCE_CYCLES=1"]
     async fn process_resource_cycles() -> Result<()> {
+        use crate::performance::app_cycle_windows::snapshot;
         use serde_json::json;
         use std::{
-            ffi::c_void,
             sync::Mutex,
             time::{Duration, Instant},
         };
         use windows_sys::Win32::{
             Foundation::CloseHandle,
             System::Threading::{
-                GetCurrentProcess, GetExitCodeProcess, GetProcessHandleCount, OpenProcess,
-                PROCESS_QUERY_LIMITED_INFORMATION,
+                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             },
         };
         if std::env::var("HUIFA_RESOURCE_CYCLES").as_deref() != Ok("1") {
             return Ok(());
-        }
-        #[repr(C)]
-        #[derive(Default)]
-        struct Memory {
-            cb: u32,
-            faults: u32,
-            peak_working_set: usize,
-            working_set: usize,
-            peak_paged: usize,
-            paged: usize,
-            peak_nonpaged: usize,
-            nonpaged: usize,
-            pagefile: usize,
-            peak_pagefile: usize,
-            private: usize,
-        }
-        #[repr(C)]
-        #[derive(Default)]
-        struct ThreadEntry {
-            size: u32,
-            usage: u32,
-            id: u32,
-            owner: u32,
-            base_priority: i32,
-            delta_priority: i32,
-            flags: u32,
-        }
-        #[link(name = "psapi")]
-        unsafe extern "system" {
-            fn GetProcessMemoryInfo(process: *mut c_void, counters: *mut Memory, size: u32) -> i32;
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> *mut c_void;
-            fn Thread32First(snapshot: *mut c_void, entry: *mut ThreadEntry) -> i32;
-            fn Thread32Next(snapshot: *mut c_void, entry: *mut ThreadEntry) -> i32;
-        }
-        fn snapshot() -> Result<serde_json::Value> {
-            let mut memory = Memory {
-                cb: std::mem::size_of::<Memory>() as u32,
-                ..Default::default()
-            };
-            let mut handles = 0;
-            let mut threads = 0;
-            unsafe {
-                anyhow::ensure!(
-                    GetProcessMemoryInfo(
-                        GetCurrentProcess(),
-                        &mut memory,
-                        std::mem::size_of::<Memory>() as u32
-                    ) != 0,
-                    "Cannot measure process memory"
-                );
-                anyhow::ensure!(
-                    GetProcessHandleCount(GetCurrentProcess(), &mut handles) != 0,
-                    "Cannot measure process handles"
-                );
-                let list = CreateToolhelp32Snapshot(4, 0);
-                anyhow::ensure!(list as isize != -1, "Cannot measure process threads");
-                let mut entry = ThreadEntry {
-                    size: std::mem::size_of::<ThreadEntry>() as u32,
-                    ..Default::default()
-                };
-                if Thread32First(list, &mut entry) != 0 {
-                    loop {
-                        if entry.owner == std::process::id() {
-                            threads += 1;
-                        }
-                        if Thread32Next(list, &mut entry) == 0 {
-                            break;
-                        }
-                    }
-                }
-                CloseHandle(list);
-            }
-            Ok(
-                json!({"private_bytes":memory.private,"working_set_bytes":memory.working_set,"handles":handles,"threads":threads}),
-            )
         }
         fn running(pid: u32) -> bool {
             unsafe {
@@ -1352,12 +1377,7 @@ mod tests {
             }
         }
         let root = tempfile::tempdir()?;
-        let app = crate::App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = crate::App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         let mut warmup = Vec::new();

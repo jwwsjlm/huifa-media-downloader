@@ -5,7 +5,7 @@
 //! Fixture creation and the first tool freeze are outside the measured samples.
 
 use crate::{
-    App, AppConfig, DownloadOptions,
+    App, AppConfig,
     db::Database,
     model::{Media, Task},
     tools,
@@ -137,6 +137,123 @@ where
     Ok(summary(name, warmups, elapsed, details))
 }
 
+#[tokio::test]
+#[ignore = "isolated duplicate-add benchmark; requires HUIFA_PERF=dedupe"]
+async fn duplicate_download_admission_performance() -> Result<()> {
+    if std::env::var("HUIFA_PERF").as_deref() != Ok("dedupe") {
+        return Ok(());
+    }
+    ensure!(!cfg!(debug_assertions), "Run the benchmark with --release");
+    let root = tempfile::tempdir()?;
+    let config = crate::tests::test_config(root.path(), "output");
+    let count = 10_000;
+    std::fs::create_dir_all(&config.data_dir)?;
+    let path = config.data_dir.join("rust-core.sqlite3");
+    drop(Database::open(&path)?);
+    {
+        let mut db = Connection::open(path)?;
+        let transaction = db.transaction()?;
+        {
+            let mut insert = transaction.prepare("INSERT INTO tasks VALUES(?1,?2)")?;
+            let mut task = crate::tests::paused_task(Default::default());
+            task.download_dir = Some(config.download_dir.clone());
+            for index in 0..count {
+                task.id = task_id(index);
+                task.url = format!("https://www.youtube.com/watch?v=vid{index:08}");
+                insert.execute(params![task.id, serde_json::to_string(&task)?])?;
+            }
+        }
+        transaction.commit()?;
+    }
+    let app = App::open(config).await?;
+    for links in [1, 80] {
+        let indices = (count / 2)..(count / 2 + links);
+        let request = json!({"urls": indices.clone().map(|i| format!("https://youtu.be/vid{i:08}")).collect::<Vec<_>>(), "report":true});
+        let expected = json!({"ids":indices.clone().map(task_id).collect::<Vec<_>>(), "results":indices.map(|i| json!({"id":task_id(i), "status":"paused", "action":"existing"})).collect::<Vec<_>>()});
+        assert_eq!(app.command("tasks.add", request.clone()).await?, expected);
+        let result = measure_async(
+            "duplicate_download_admission",
+            2,
+            DATABASE_SAMPLES,
+            json!({"history":count,"links":links}),
+            || app.command("tasks.add", request.clone()),
+        )
+        .await?;
+        println!("{}", serde_json::to_string(&result)?);
+    }
+    app.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "new task admission benchmark; requires HUIFA_PERF=add-single or add-batch"]
+async fn new_download_admission_performance() -> Result<()> {
+    let batch = match std::env::var("HUIFA_PERF").as_deref() {
+        Ok("add-single") => false,
+        Ok("add-batch") => true,
+        _ => return Ok(()),
+    };
+    ensure!(!cfg!(debug_assertions), "Run the benchmark with --release");
+    let root = tempfile::tempdir()?;
+    let mut config = crate::tests::test_config(root.path(), "downloads");
+    config.tool_dir = Some(
+        std::env::var_os("HUIFA_TEST_TOOLS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")
+            }),
+    );
+    let app = App::open(config).await?;
+    let _metadata = app.metadata.clone().acquire_many_owned(3).await?;
+    app.freeze_tools().await?;
+    let count = 240;
+    let mut times = vec![];
+    for sample in 0..3 {
+        let plans: Vec<_> = (0..count).map(|index| json!({"url":format!("https://example.test/{sample}/{index}.mp4"), "options":{"collectionMode":"single"}})).collect();
+        let started = Instant::now();
+        let ids = if batch {
+            let result = app.command("tasks.add", json!({"plans":plans})).await?;
+            assert_eq!(result["issues"], json!([]));
+            result["ids"]
+                .as_array()
+                .context("Missing task IDs")?
+                .clone()
+        } else {
+            let mut ids = Vec::new();
+            for plan in plans {
+                let result = app
+                    .command(
+                        "tasks.add",
+                        json!({"urls":[plan["url"]], "options":plan["options"]}),
+                    )
+                    .await?;
+                ids.push(result[0].clone());
+            }
+            ids
+        };
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(ids.len(), count);
+        assert_eq!(
+            ids.iter()
+                .map(|id| id.as_str().unwrap())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            count
+        );
+        times.push(elapsed);
+        println!("NEW_ADD batch={batch} count={count} sample={sample} elapsed_ms={elapsed:.3}");
+    }
+    println!(
+        "{}",
+        summary(
+            "new_download_admission",
+            0,
+            times,
+            json!({"batch":batch,"links":count})
+        )
+    );
+    app.shutdown().await
+}
+
 fn measure_database(root: &Path, count: usize, results: &mut Vec<Value>) -> Result<PathBuf> {
     let (path, record_bytes) = seed_catalog(root, count)?;
     let database = Database::open(&path)?;
@@ -200,43 +317,11 @@ fn measure_database(root: &Path, count: usize, results: &mut Vec<Value>) -> Resu
 
 fn fixture_task(tools: HashMap<String, PathBuf>) -> Task {
     Task {
-        kind: "media".into(),
-        files: vec![],
         id: task_id(0),
         url: "https://example.test/performance-fixture.mp4".into(),
         title: "Performance audit tool fixture".into(),
-        thumbnail: None,
-        size: None,
-        transfer_bytes: vec![],
-        source_info: None,
-        media_info: None,
-        steps: vec![],
-        step_index: None,
-        status: "paused".into(),
-        stage: "queued".into(),
-        progress: 0.0,
-        stage_progress: None,
-        stage_indeterminate: true,
-        speed: None,
-        eta: None,
-        error: None,
-        warnings: vec![],
         created_at: "2026-01-01T00:00:00Z".into(),
-        completed_at: None,
-        options: DownloadOptions::default(),
-        download_dir: None,
-        output_path: None,
-        previous_outputs: vec![],
-        cookie_snapshot: None,
-        proxy_snapshot: None,
-        manifest: None,
-        publication: None,
-        destination: None,
-        priority: 0,
-        live: false,
-        conversion: false,
-        compression: None,
-        tools,
+        ..crate::tests::paused_task(tools)
     }
 }
 
@@ -637,7 +722,7 @@ async fn real_gpu_compression_overlaps_source_audit_and_cancels() -> Result<()> 
                 drop(tokio::time::timeout(Duration::from_secs(2), app.resource_permit(original, phase, &CancellationToken::new())).await??);
             }
             drop(tokio::time::timeout(Duration::from_secs(2), app.gpu_permit(original, false, &frozen, &CancellationToken::new())).await??);
-            ensure!(app.processor.available_permits() == 2 && app.queued_slots.lock().unwrap().values().all(Vec::is_empty), "GPU source-audit resources were not released");
+            ensure!(app.processor.available_permits() == 2 && app.queued_slots.lock().unwrap().values().all(std::collections::VecDeque::is_empty), "GPU source-audit resources were not released");
             results.push(json!({"kind":if cancel_during_overlap {"cancel"} else {"complete"},"elapsed_ms":started.elapsed().as_millis(),"maximum_continuous_overlap_ms":maximum_overlap.as_millis(),"overlapping_commands":evidence,"full_encode_commands":encodes,"output_bytes":output_bytes,"cancelled_child_pids":cancelled_pids,"all_owned_children_exited":true,"resource_permits_reusable":true,"source_unchanged":true}));
             app.command("tasks.delete", json!({"id":id,"deleteFiles":true})).await?;
         }
@@ -869,7 +954,7 @@ async fn performance_audit_baseline() -> Result<()> {
 }
 
 #[cfg(windows)]
-mod app_cycle_windows {
+pub(super) mod app_cycle_windows {
     use super::*;
     use std::ffi::c_void;
     use windows_sys::Win32::{
@@ -959,7 +1044,7 @@ mod app_cycle_windows {
         Ok(children)
     }
 
-    pub(super) fn snapshot() -> Result<Value> {
+    pub(crate) fn snapshot() -> Result<Value> {
         let mut memory = Memory {
             cb: std::mem::size_of::<Memory>() as u32,
             ..Default::default()
@@ -1197,7 +1282,11 @@ async fn app_resource_cycles() -> Result<()> {
             "A scheduling permit survived task cleanup"
         );
         ensure!(
-            app.queued_slots.lock().unwrap().values().all(Vec::is_empty),
+            app.queued_slots
+                .lock()
+                .unwrap()
+                .values()
+                .all(std::collections::VecDeque::is_empty),
             "A resource wait queue survived task cleanup"
         );
         ensure!(

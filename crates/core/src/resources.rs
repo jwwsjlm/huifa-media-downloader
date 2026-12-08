@@ -287,12 +287,7 @@ mod tests {
     #[tokio::test]
     async fn resources_return_after_cancellation_and_cpu_tasks_remain_serial() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         for _ in 0..30 {
@@ -320,20 +315,61 @@ mod tests {
             drop(gpu);
             assert_eq!(app.resources.gpu.available_permits(), 2);
         }
-        assert!(app.queued_slots.lock().unwrap().values().all(Vec::is_empty));
+        assert!(
+            app.queued_slots
+                .lock()
+                .unwrap()
+                .values()
+                .all(std::collections::VecDeque::is_empty)
+        );
         app.shutdown().await?;
         Ok(())
     }
 
     #[tokio::test]
+    async fn bounded_encoder_probes_do_not_acquire_the_full_analysis_thread_budget() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
+        let task = crate::tests::paused_task(Default::default());
+        app.db.insert_task(&task)?;
+
+        for gpu in [false, true] {
+            let full_scan = app
+                .resources
+                .threads
+                .clone()
+                .acquire_many_owned(app.resources.thread_count)
+                .await?;
+            let permit = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                app.encoder_probe_permit(&task.id, gpu, &CancellationToken::new()),
+            )
+            .await??;
+            assert_eq!(
+                app.resources.threads.available_permits(),
+                0,
+                "probe incorrectly consumed or released full-scan thread slots"
+            );
+            if gpu {
+                assert_eq!(app.resources.gpu.available_permits(), 0);
+            } else {
+                assert_eq!(app.resources.cpu.available_permits(), 0);
+            }
+            drop(permit);
+            drop(full_scan);
+            assert_eq!(
+                app.resources.threads.available_permits(),
+                app.resources.thread_count as usize
+            );
+        }
+
+        app.shutdown().await
+    }
+
+    #[tokio::test]
     async fn completed_runners_are_reaped_across_thirty_retries() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         for _ in 0..30 {
@@ -357,12 +393,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_one_waiter_does_not_remove_another_for_the_same_task() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         let semaphore = Arc::new(Semaphore::new(0));
@@ -381,7 +412,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .get("same-task")
-                .map_or(0, Vec::len)
+                .map_or(0, std::collections::VecDeque::len)
                 != 2
             {
                 tokio::task::yield_now().await;

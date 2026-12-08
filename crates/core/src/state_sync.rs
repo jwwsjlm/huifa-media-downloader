@@ -25,7 +25,12 @@ impl Default for History {
             .unwrap_or_default()
             .as_micros() as u64;
         LAST.fetch_max(clock, Ordering::SeqCst);
-        let revision = LAST.fetch_add(1, Ordering::SeqCst) + 1;
+        Self::starting_at(LAST.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+}
+
+impl History {
+    fn starting_at(revision: u64) -> Self {
         Self {
             revision,
             floor: revision,
@@ -33,9 +38,7 @@ impl Default for History {
             events: VecDeque::new(),
         }
     }
-}
 
-impl History {
     #[cfg(all(test, windows))]
     pub(crate) fn retained(&self) -> (usize, usize) {
         (self.events.len(), self.bytes)
@@ -81,6 +84,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn numeric_cursor_alone_cannot_distinguish_overlapping_processes() {
+        let mut previous = History::starting_at(11);
+        for index in 0..3 {
+            previous.push("task.upsert", json!({"id":format!("old-{index}")}));
+        }
+        let mut restarted = History::starting_at(12);
+        for index in 0..2 {
+            restarted.push("task.upsert", json!({"id":format!("new-{index}")}));
+        }
+        assert_eq!(
+            restarted.sync(previous.revision),
+            json!({"revision":14,"reset":false,"events":[]})
+        );
+    }
+
+    #[test]
     fn history_is_ordered_bounded_and_detects_restarts() {
         let mut history = History::default();
         let initial = history.revision;
@@ -116,11 +135,7 @@ mod tests {
     async fn snapshot_cursor_replays_public_mutations_and_rejects_invalid_cursors()
     -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let config = crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(root.path(), "downloads");
         let app = crate::App::open(config.clone()).await?;
         let snapshot = app
             .command("snapshot", json!({"includeTools":false}))
@@ -166,41 +181,56 @@ mod tests {
 
     #[test]
     fn suffix_matches_revision_filter_after_ring_wrap_and_byte_eviction() {
-        let mut history = History::default();
-        for index in 0..MAX_EVENTS * 2 {
-            history.push("task.remove", json!(index));
-        }
-        for since in [
-            history.floor,
-            history.floor + 1,
-            history.revision - 1,
-            history.revision,
+        for sizes in [
+            vec![0; MAX_EVENTS * 2],
+            vec![MAX_BYTES / 3; 4],
+            vec![0, MAX_BYTES],
+            vec![0, MAX_BYTES, 1, 0],
+            vec![],
         ] {
-            let expected: Vec<_> = history
-                .events
+            let mut history = History::default();
+            let produced: Vec<_> = sizes
+                .into_iter()
+                .enumerate()
+                .map(|(index, size)| history.push("test", json!([index, "x".repeat(size)])))
+                .collect();
+            let retained: Vec<_> = produced
                 .iter()
-                .filter(|(event, _)| event.revision > since)
+                .rev()
+                .take(MAX_EVENTS)
+                .scan(0, |total, event| {
+                    *total += serde_json::to_vec(event).unwrap().len();
+                    Some((event, *total))
+                })
+                .take_while(|(_, total)| *total <= MAX_BYTES)
                 .map(|(event, _)| event)
                 .collect();
-            assert_eq!(
-                history.sync(since),
-                json!({"revision":history.revision,"reset":false,"events":expected})
-            );
+            let revision = history.revision;
+            let floor = revision - retained.len() as u64;
+            let mut cursors = vec![
+                floor - 1,
+                floor,
+                floor + 1,
+                floor.midpoint(revision),
+                revision,
+                revision + 1,
+            ];
+            cursors.sort_unstable();
+            cursors.dedup();
+            for since in cursors {
+                let reset = !(floor..=revision).contains(&since);
+                let events: Vec<_> = retained
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|event| !reset && event.revision > since)
+                    .collect();
+                assert_eq!(
+                    history.sync(since),
+                    json!({"revision":revision,"reset":reset,"events":events})
+                );
+            }
         }
-        assert_eq!(history.sync(history.floor - 1)["reset"], true);
-        for _ in 0..2 {
-            history.push("large", json!("x".repeat(MAX_BYTES / 2)));
-        }
-        assert_eq!(history.events.len(), 1);
-        assert_eq!(
-            history.sync(history.floor)["events"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(history.sync(history.revision)["events"], json!([]));
-        assert_eq!(history.sync(history.floor - 1)["reset"], true);
     }
 
     #[test]

@@ -2210,12 +2210,7 @@ mod tests {
     -> Result<()> {
         for shutdown in [false, true] {
             let root = tempfile::tempdir()?;
-            let app = App::open(crate::AppConfig {
-                data_dir: root.path().join("data"),
-                download_dir: root.path().join("output"),
-                tool_dir: None,
-            })
-            .await?;
+            let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
             let guard = app.tool_update_lock.lock().await;
             let cancel = CancellationToken::new();
             let options = DownloadOptions::default();
@@ -2852,12 +2847,7 @@ mod tests {
     #[tokio::test]
     async fn missing_subtitles_require_a_decision_without_changing_the_task() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.options.subtitle_language = "ja".into();
         app.db.insert_task(&task)?;
@@ -2902,12 +2892,7 @@ mod tests {
     #[tokio::test]
     async fn login_cookies_reach_ytdlp_only_through_a_temporary_file() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let text =
             "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsid\tlogin-secret\n";
         let imported = app.import_login_cookies("Login", text)?;
@@ -2937,12 +2922,7 @@ mod tests {
     async fn absent_frozen_deno_disables_default_runtime_and_invalid_snapshot_is_rejected()
     -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let cookies = Cookies::new(&app, None)?;
         let mut task = crate::tests::paused_task(std::collections::HashMap::new());
         let args = base_args(&app, &task.options, &cookies, Some(&task)).await?;
@@ -3161,12 +3141,7 @@ mod tests {
     #[tokio::test]
     async fn stream_process_has_bounded_retries_and_cancellable_backoff() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         #[cfg(windows)]
         let (executable, prefix) = {
             let script = root.path().join("stream.ps1");
@@ -3248,12 +3223,7 @@ mod tests {
     #[tokio::test]
     async fn metadata_process_retries_once_then_succeeds_and_obeys_cancellation() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         let counter = root.path().join("attempts");
@@ -3322,12 +3292,7 @@ mod tests {
     #[tokio::test]
     async fn metadata_process_classifies_verbose_errors_and_cancels_backoff() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         #[cfg(windows)]
         let (executable, prefix) = {
             let script = root.path().join("metadata-errors.ps1");
@@ -3415,12 +3380,7 @@ mod tests {
     #[tokio::test]
     async fn ordinary_and_waiting_metadata_reject_a_single_65_mib_line() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         #[cfg(windows)]
         let (executable, args) = (
             PathBuf::from("powershell.exe"),
@@ -3572,11 +3532,7 @@ mod checkpoint_tests {
     async fn pending_checkpoints_preserve_urls_before_transfer_and_reject_changed_plans()
     -> Result<()> {
         let root = tempfile::tempdir()?;
-        let config = crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(root.path(), "output");
         let app = App::open(config.clone()).await?;
         let mut task = crate::tests::paused_task(Default::default());
         let info = json!({"id":"pending","duration":1,"formats":[{"format_id":"v","url":"https://example.test/media?signature=original","ext":"mp4","width":320,"height":180,"vcodec":"avc1","acodec":"mp4a.40.2"}]});
@@ -3641,12 +3597,7 @@ mod checkpoint_tests {
     #[tokio::test]
     async fn checkpoints_validate_owned_media_and_the_saved_plan() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let task = crate::tests::paused_task(Default::default());
         let info = json!({"id":"checkpoint","duration":1,"formats":[{"format_id":"v","url":"https://example.test/media?token=private","ext":"mp4","width":320,"height":180,"vcodec":"avc1","acodec":"mp4a.40.2"}]});
         let formats = select_formats(&info, &task.options)?;

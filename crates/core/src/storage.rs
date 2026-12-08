@@ -215,12 +215,7 @@ mod tests {
     #[tokio::test]
     async fn busy_runtime_cleanup_preserves_caches_and_does_not_block_cancellation() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let mut completed = crate::tests::paused_task(Default::default());
         completed.status = "completed".into();
         app.db.insert_task(&completed)?;
@@ -264,12 +259,7 @@ mod tests {
     #[tokio::test]
     async fn completed_cleanup_keeps_results_previews_and_failed_sources() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let mut completed = crate::tests::paused_task(Default::default());
         completed.status = "completed".into();
         let result = app.download_directory().join("result.mp4");
@@ -309,12 +299,7 @@ mod tests {
     #[tokio::test]
     async fn runtime_cleanup_preserves_current_and_task_references() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let tools = app.config.data_dir.join("tools");
         let kept = tools.join("frozen").join("a".repeat(64));
         let unused = tools.join("frozen").join("b".repeat(64));

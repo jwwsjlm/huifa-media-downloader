@@ -131,12 +131,8 @@ mod tests {
     async fn shutdown_cancels_a_pending_release_check() -> Result<()> {
         use tokio::io::AsyncReadExt;
         let directory = tempfile::tempdir()?;
-        let app = crate::App::open(crate::AppConfig {
-            data_dir: directory.path().join("data"),
-            download_dir: directory.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app =
+            crate::App::open(crate::tests::test_config(directory.path(), "downloads")).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let proxy = format!("http://{}", listener.local_addr()?);
         app.command(
@@ -226,13 +222,24 @@ mod tests {
                 tokio::spawn(async move {
                     let mut request = [0; 8192];
                     let size = socket.read(&mut request).await.unwrap_or(0);
-                    let latest = request[..size].starts_with(b"GET /latest ");
-                    let reply = if latest {
-                        "HTTP/1.1 302 Found\r\nLocation: https://github.com/jwwsjlm/huifa-media-downloader/releases/tag/v0.4.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    let path = std::str::from_utf8(&request[..size])
+                        .unwrap_or_default()
+                        .split_ascii_whitespace()
+                        .nth(1)
+                        .unwrap_or_default();
+                    let (status, headers) = if let Some(tag) = path.strip_prefix("/latest/") {
+                        (
+                            "302 Found",
+                            format!(
+                                "Location: https://github.com/jwwsjlm/huifa-media-downloader/releases/tag/{tag}\r\n"
+                            ),
+                        )
+                    } else if path == "/api/429" {
+                        ("429 Too Many Requests", "Retry-After: 1\r\n".into())
                     } else {
-                        "HTTP/1.1 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ("403 Forbidden", "X-RateLimit-Remaining: 0\r\n".into())
                     };
-                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.write_all(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
                 });
             }
         });
@@ -240,21 +247,30 @@ mod tests {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let result = check(
-            &client,
-            "0.4.0",
-            &format!("{base}/api"),
-            &format!("{base}/latest"),
-        )
-        .await;
+        for status in [403, 429] {
+            for (tag, expected) in [
+                ("v0.4.0", false),
+                ("v0.4.1", true),
+                ("v0.10.0", true),
+                ("v0.3.9", false),
+            ] {
+                let latest_url = format!("{base}/latest/{tag}");
+                let result = check(
+                    &client,
+                    "0.4.0",
+                    &format!("{base}/api/{status}"),
+                    &latest_url,
+                )
+                .await?;
+                assert_eq!(result["latestVersion"], &tag[1..]);
+                assert_eq!(result["updateAvailable"], expected);
+                assert_eq!(
+                    result["url"],
+                    format!("https://github.com/jwwsjlm/huifa-media-downloader/releases/tag/{tag}")
+                );
+            }
+        }
         fixture.abort();
-        let result = result?;
-        assert_eq!(result["latestVersion"], "0.4.1");
-        assert_eq!(result["updateAvailable"], true);
-        assert_eq!(
-            result["url"],
-            "https://github.com/jwwsjlm/huifa-media-downloader/releases/tag/v0.4.1"
-        );
         Ok(())
     }
     #[test]

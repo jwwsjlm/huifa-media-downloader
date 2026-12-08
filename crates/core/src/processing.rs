@@ -777,32 +777,37 @@ pub(crate) async fn process_task(
     } else {
         0.0
     };
-    let mut cover_copy = cover_duration > 0.0
-        && !cuts
-        && live_timing.is_none()
-        && duration > 1.0
-        && task.options.prepend_cover_frames == 3
-        && audio.len() <= 1
-        && audio.iter().all(|(input, stream, _)| {
+    let audio_codecs = audio
+        .iter()
+        .map(|(input, stream, _)| {
             streams(&inputs[*input].probe)
                 .find(|s| s["index"].as_u64() == Some(*stream))
-                .is_some_and(|s| text(s, "codec_name") == "opus")
+                .map(|s| text(s, "codec_name").to_string())
+                .unwrap_or_default()
         })
-        && video.is_some_and(|index| {
-            cover_copy_supported(&task, &inputs[index].probe, &manifest.output_extension)
-        });
+        .collect::<Vec<_>>();
+    let cover_copy_options = CoverCopyOptions {
+        duration,
+        cover_duration,
+        cuts,
+        live: live_timing.is_some(),
+        prepend_frames: task.options.prepend_cover_frames,
+        audio_codecs: audio_codecs.clone(),
+    };
+    let mut cover_copy = video.is_some_and(|index| {
+        cover_copy_preconditions(
+            &task,
+            &inputs[index].probe,
+            &manifest.output_extension,
+            cover_copy_options,
+        )
+    });
     if cover_copy {
-        let packets =
-            probe_first_video_packets(app, &task, &inputs[video.unwrap()].path, 1, cancel).await?;
-        cover_copy = packets.first().is_some_and(|packet| {
-            text(packet, "flags").contains('K')
-                && text(packet, "pts_time")
-                    .parse::<f64>()
-                    .is_ok_and(|pts| pts.abs() < 0.000_001)
-                && text(packet, "dts_time")
-                    .parse::<f64>()
-                    .is_ok_and(|dts| (dts + 1.0 / fps).abs() < 0.000_001)
-        });
+        cover_copy = cover_copy_probe_result(
+            probe_first_video_packets(app, &task, &inputs[video.unwrap()].path, 1, cancel).await,
+            fps,
+            cancel.is_cancelled(),
+        )?;
     }
     let intro = if cover_duration > 0.0 {
         let stream = streams(&inputs[video.unwrap()].probe)
@@ -2032,6 +2037,25 @@ fn publication_files(
     (entries, backups)
 }
 
+fn validate_publication_paths(
+    app: &App,
+    task: &Task,
+    entry: &AuxiliaryPublication,
+    backup: &Path,
+) -> Result<()> {
+    for path in [entry.target.as_path(), entry.temporary.as_path(), backup] {
+        crate::reject_links(path)?;
+        ensure!(
+            path.parent()
+                .context("Publication path has no directory")?
+                .canonicalize()?
+                .starts_with(app.task_download_directory(task)?),
+            "Publication path is outside the owned downloads directory"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn prepare_redownload(app: &App, task: &Task) -> Result<()> {
     let _publication_guard = app.publication_lock.lock().await;
     let mut task = app.db.task(&task.id)?;
@@ -2053,16 +2077,7 @@ pub(crate) async fn prepare_redownload(app: &App, task: &Task) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut installed = Vec::new();
         for (index, (entry, backup)) in entries.iter().zip(&backups).enumerate() {
-            for path in [&entry.target, &entry.temporary, backup] {
-                crate::reject_links(path)?;
-                ensure!(
-                    path.parent()
-                        .context("Publication path has no directory")?
-                        .canonicalize()?
-                        .starts_with(app.task_download_directory(&task)?),
-                    "Publication path is outside the owned downloads directory"
-                );
-            }
+            validate_publication_paths(app, &task, entry, backup)?;
             if entry.temporary.exists() {
                 ensure!(
                     hash_file(&entry.temporary)? == (entry.hash.clone(), entry.size),
@@ -2129,16 +2144,7 @@ pub(crate) async fn prepare_task_deletion(app: &App, id: &str) -> Result<()> {
     };
     let (entries, backups) = publication_files(publication, id);
     for (entry, backup) in entries.iter().zip(&backups) {
-        for path in [&entry.target, &entry.temporary, backup] {
-            crate::reject_links(path)?;
-            ensure!(
-                path.parent()
-                    .context("Publication path has no directory")?
-                    .canonicalize()?
-                    .starts_with(app.task_download_directory(&task)?),
-                "Publication path is outside the owned downloads directory"
-            );
-        }
+        validate_publication_paths(app, &task, entry, backup)?;
         if entry.temporary.exists() {
             ensure!(
                 hash_file(&entry.temporary)? == (entry.hash.clone(), entry.size),
@@ -2181,16 +2187,7 @@ async fn publish(app: &Arc<App>, mut task: Task, cancel: &CancellationToken) -> 
     let all_media = app.db.media()?;
     let mut destinations = std::collections::HashSet::new();
     for (entry, backup) in entries.iter().zip(&backups) {
-        for path in [&entry.target, &entry.temporary, backup] {
-            crate::reject_links(path)?;
-            ensure!(
-                path.parent()
-                    .context("Publication path has no directory")?
-                    .canonicalize()?
-                    .starts_with(app.task_download_directory(&task)?),
-                "Publication path is outside the owned downloads directory"
-            );
-        }
+        validate_publication_paths(app, &task, entry, backup)?;
         let destination = entry.target.to_string_lossy().into_owned();
         #[cfg(windows)]
         let destination = destination.to_lowercase();
@@ -2439,16 +2436,7 @@ fn finish_publication(app: &App, mut task: Task, all_media: &[Media]) -> Result<
         .context("Publication journal is missing")?;
     let (entries, backups) = publication_files(publication, &task.id);
     for (entry, backup) in entries.iter().zip(&backups) {
-        for path in [&entry.target, &entry.temporary, backup] {
-            crate::reject_links(path)?;
-            ensure!(
-                path.parent()
-                    .context("Publication path has no directory")?
-                    .canonicalize()?
-                    .starts_with(app.task_download_directory(&task)?),
-                "Publication path is outside the owned downloads directory"
-            );
-        }
+        validate_publication_paths(app, &task, entry, backup)?;
         if backup.exists() {
             ensure!(
                 entry.target.is_file()
@@ -2785,6 +2773,7 @@ fn cover_copy_supported(task: &Task, probe: &Value, extension: &str) -> bool {
             .find(|stream| text(stream, "codec_type") == "video")
             .is_some_and(|stream| {
                 text(stream, "codec_name") == "h264"
+                    && text(stream, "codec_tag_string") == "avc1"
                     && stream["side_data_list"]
                         .as_array()
                         .is_none_or(|items| items.is_empty())
@@ -2808,6 +2797,55 @@ fn cover_copy_supported(task: &Task, probe: &Value, extension: &str) -> bool {
                         .parse::<f64>()
                         .is_ok_and(|start| start.abs() < 0.000_001)
             })
+}
+
+struct CoverCopyOptions {
+    duration: f64,
+    cover_duration: f64,
+    cuts: bool,
+    live: bool,
+    prepend_frames: u32,
+    audio_codecs: Vec<String>,
+}
+
+fn cover_copy_preconditions(
+    task: &Task,
+    probe: &Value,
+    extension: &str,
+    options: CoverCopyOptions,
+) -> bool {
+    options.duration.is_finite()
+        && options.duration > 1.0
+        && options.cover_duration.is_finite()
+        && (options.cover_duration - f64::from(options.prepend_frames) / 30.0).abs() < 0.000_001
+        && !options.cuts
+        && !options.live
+        && options.prepend_frames == 3
+        && options.audio_codecs.len() <= 1
+        && options.audio_codecs.iter().all(|codec| codec == "opus")
+        && cover_copy_supported(task, probe, extension)
+}
+
+fn cover_copy_first_packet_is_compatible(packet: &Value, fps: f64) -> bool {
+    fps.is_finite()
+        && fps > 0.0
+        && text(packet, "flags").contains('K')
+        && text(packet, "pts_time")
+            .parse::<f64>()
+            .is_ok_and(|pts| pts.abs() < 0.000_001)
+        && text(packet, "dts_time")
+            .parse::<f64>()
+            .is_ok_and(|dts| (dts + 1.0 / fps).abs() < 0.000_001)
+}
+
+fn cover_copy_probe_result(packets: Result<Vec<Value>>, fps: f64, cancelled: bool) -> Result<bool> {
+    match packets {
+        Ok(packets) => Ok(packets
+            .first()
+            .is_some_and(|packet| cover_copy_first_packet_is_compatible(packet, fps))),
+        Err(_) if cancelled => bail!("Operation interrupted"),
+        Err(_) => Ok(false),
+    }
 }
 
 async fn probe_first_video_packets(
@@ -3271,29 +3309,13 @@ pub(crate) fn sanitize_filename(value: &str) -> String {
     }
     let name = value.split('.').next().unwrap_or("").to_ascii_uppercase();
     if matches!(
-        name.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
+        name.as_bytes(),
+        b"CON"
+            | b"PRN"
+            | b"AUX"
+            | b"NUL"
+            | [b'C', b'O', b'M', b'1'..=b'9']
+            | [b'L', b'P', b'T', b'1'..=b'9']
     ) {
         value.insert(0, '_');
     }
@@ -3352,11 +3374,12 @@ pub(crate) fn filename_with_id(task: &Task, extension: &str, source_id: &str) ->
         .chars()
         .take(80)
         .collect::<String>();
+    let source_id = sanitize_filename(source_id);
     let suffix_bytes = task
         .options
         .filename_template
         .replace("%(title)s", "")
-        .replace("%(id)s", &sanitize_filename(source_id))
+        .replace("%(id)s", &source_id)
         .replace("%(ext)s", extension)
         .len();
     let mut title = title;
@@ -3365,7 +3388,7 @@ pub(crate) fn filename_with_id(task: &Task, extension: &str, source_id: &str) ->
         .options
         .filename_template
         .replace("%(title)s", &title)
-        .replace("%(id)s", &sanitize_filename(source_id))
+        .replace("%(id)s", &source_id)
         .replace("%(ext)s", extension);
     let name = sanitize_filename(&template);
     if name.ends_with(&format!(".{extension}")) {
@@ -3455,16 +3478,174 @@ fn srt_time(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn cover_copy_eligibility_rejects_each_unverified_stream_property() -> Result<()> {
+        let task = crate::tests::paused_task(HashMap::new());
+        let options =
+            |duration, cover_duration, cuts, live, prepend_frames, audio_codecs: &[&str]| {
+                CoverCopyOptions {
+                    duration,
+                    cover_duration,
+                    cuts,
+                    live,
+                    prepend_frames,
+                    audio_codecs: audio_codecs.iter().map(|codec| (*codec).into()).collect(),
+                }
+            };
+        let valid = json!({
+            "format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2"},
+            "streams":[{
+                "codec_type":"video","codec_name":"h264","side_data_list":[],"tags":{"rotate":null},
+                "codec_tag_string":"avc1",
+                "profile":"High","level":40,"width":1920,"height":1080,
+                "pix_fmt":"yuv420p","sample_aspect_ratio":"1:1","field_order":"progressive",
+                "r_frame_rate":"30/1","avg_frame_rate":"30/1","time_base":"1/15360",
+                "has_b_frames":1,"color_range":"tv","color_space":"bt709",
+                "color_transfer":"bt709","color_primaries":"bt709","start_time":"0.000000"
+            }]
+        });
+        assert!(cover_copy_preconditions(
+            &task,
+            &valid,
+            "mkv",
+            options(2.0, 0.1, false, false, 3, &["opus"])
+        ));
+
+        for (pointer, incompatible) in [
+            ("/format/format_name", json!("matroska")),
+            ("/streams/0/codec_type", json!("audio")),
+            ("/streams/0/codec_name", json!("hevc")),
+            ("/streams/0/codec_tag_string", json!("hvc1")),
+            (
+                "/streams/0/side_data_list",
+                json!([{"side_data_type":"Display Matrix"}]),
+            ),
+            ("/streams/0/tags/rotate", json!("90")),
+            ("/streams/0/profile", json!("Main")),
+            ("/streams/0/level", json!(41)),
+            ("/streams/0/width", json!(1280)),
+            ("/streams/0/height", json!(720)),
+            ("/streams/0/pix_fmt", json!("yuv420p10le")),
+            ("/streams/0/sample_aspect_ratio", json!("4:3")),
+            ("/streams/0/field_order", json!("tt")),
+            ("/streams/0/r_frame_rate", json!("60/1")),
+            ("/streams/0/avg_frame_rate", json!("60/1")),
+            ("/streams/0/time_base", json!("1/90000")),
+            ("/streams/0/has_b_frames", json!(0)),
+            ("/streams/0/color_range", json!("pc")),
+            ("/streams/0/color_space", json!("smpte170m")),
+            ("/streams/0/color_transfer", json!("smpte2084")),
+            ("/streams/0/color_primaries", json!("smpte432")),
+            ("/streams/0/start_time", json!("0.033333")),
+        ] {
+            let mut probe = valid.clone();
+            *probe.pointer_mut(pointer).context(pointer)? = incompatible;
+            assert!(
+                !cover_copy_preconditions(
+                    &task,
+                    &probe,
+                    "mkv",
+                    options(2.0, 0.1, false, false, 3, &["opus"])
+                ),
+                "cover copy accepted changed property {pointer}"
+            );
+        }
+
+        for (duration, cover_duration, cuts, live, frames, audio) in [
+            (1.0, 0.1, false, false, 3, vec!["opus"]),
+            (f64::NAN, 0.1, false, false, 3, vec!["opus"]),
+            (2.0, 0.0, false, false, 3, vec!["opus"]),
+            (2.0, 0.11, false, false, 3, vec!["opus"]),
+            (2.0, f64::NAN, false, false, 3, vec!["opus"]),
+            (2.0, f64::INFINITY, false, false, 3, vec!["opus"]),
+            (2.0, 0.1, true, false, 3, vec!["opus"]),
+            (2.0, 0.1, false, true, 3, vec!["opus"]),
+            (2.0, 0.1, false, false, 2, vec!["opus"]),
+            (2.0, 0.1, false, false, 300, vec!["opus"]),
+            (2.0, 0.1, false, false, 3, vec!["aac"]),
+            (2.0, 0.1, false, false, 3, vec!["opus", "opus"]),
+        ] {
+            assert!(!cover_copy_preconditions(
+                &task,
+                &valid,
+                "mkv",
+                options(duration, cover_duration, cuts, live, frames, &audio),
+            ));
+        }
+        assert!(!cover_copy_preconditions(
+            &task,
+            &valid,
+            "mp4",
+            options(2.0, 0.1, false, false, 3, &[])
+        ));
+        let mut conversion = task.clone();
+        conversion.conversion = true;
+        assert!(!cover_copy_preconditions(
+            &conversion,
+            &valid,
+            "mkv",
+            options(2.0, 0.1, false, false, 3, &[])
+        ));
+        let mut reencode = task;
+        reencode.options.encoder = "libx265".into();
+        assert!(!cover_copy_preconditions(
+            &reencode,
+            &valid,
+            "mkv",
+            options(2.0, 0.1, false, false, 3, &[])
+        ));
+        let mut extra_stream = valid;
+        extra_stream["streams"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"codec_type":"audio","codec_name":"opus"}));
+        assert!(!cover_copy_preconditions(
+            &crate::tests::paused_task(HashMap::new()),
+            &extra_stream,
+            "mkv",
+            options(2.0, 0.1, false, false, 3, &[])
+        ));
+
+        let first_packet = json!({"flags":"K_","pts_time":"0.000000","dts_time":"-0.033333"});
+        assert!(cover_copy_first_packet_is_compatible(&first_packet, 30.0));
+        for (packet, fps) in [
+            (
+                json!({"flags":"__","pts_time":"0.000000","dts_time":"-0.033333"}),
+                30.0,
+            ),
+            (
+                json!({"flags":"K_","pts_time":"0.010000","dts_time":"-0.033333"}),
+                30.0,
+            ),
+            (
+                json!({"flags":"K_","pts_time":"0.000000","dts_time":"0.000000"}),
+                30.0,
+            ),
+            (first_packet.clone(), 0.0),
+            (first_packet.clone(), f64::INFINITY),
+        ] {
+            assert!(!cover_copy_first_packet_is_compatible(&packet, fps));
+        }
+        assert!(!cover_copy_probe_result(
+            Err(anyhow::anyhow!("fixture probe failed")),
+            30.0,
+            false
+        )?);
+        assert!(cover_copy_probe_result(Err(anyhow::anyhow!("cancelled")), 30.0, true).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires bundled FFmpeg/FFprobe runtimes; CPU and local fixtures only"]
     async fn copy_cover_intro_preserves_compressed_media_and_asset_timing() -> Result<()> {
         let root = tempfile::tempdir()?;
+        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools");
         let tools = std::env::var_os("HUIFA_TEST_TOOLS")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")
-            });
+            .filter(|path| path.join("ffmpeg.exe").is_file())
+            .unwrap_or(bundled);
         let app = App::open(crate::AppConfig {
             data_dir: root.path().join("data"),
             download_dir: root.path().join("downloads"),
@@ -4599,7 +4780,6 @@ mod tests {
     fn unicode_filenames_fit_component_limits_and_keep_media_ids_and_extensions() {
         let mut task = crate::tests::paused_task(Default::default());
         task.options.filename_template = "%(title)s - %(id)s.%(ext)s".into();
-        task.title = "多字节😀视频标题".repeat(40);
         task.manifest = Some(SourceManifest {
             version: 1,
             directory: PathBuf::new(),
@@ -4610,27 +4790,35 @@ mod tests {
             sponsor_segments: vec![],
             output_extension: "mp4".into(),
         });
-        let filename = output_filename(&task, "mp4");
-        assert!(filename.len() <= 220, "{filename}");
-        assert!(filename.ends_with(" - 7695747024182590437.mp4"));
-        let sidecar = PathBuf::from(&filename).with_extension("info.json");
-        assert!(sidecar.file_name().unwrap().len() <= 240);
-        assert!(sanitize_filename(&task.title).len() <= 240);
-        for name in [
-            format!("{} [assets].info.json", sanitize_filename(&task.title)),
-            format!(
-                "{}.chapter-01-{}.mkv",
-                filename,
-                sanitize_filename(&task.title)
-            ),
-            format!("{}.info.json", "😀".repeat(150)),
-        ] {
-            let bounded = bounded_filename(&name);
-            assert!(bounded.len() <= 240, "{} bytes: {bounded}", bounded.len());
-            assert_eq!(
-                Path::new(&bounded).extension(),
-                Path::new(&name).extension()
-            );
+        for unit in ["a", "多", "e\u{301}", "😀", "demo:😀"] {
+            for count in [
+                1, 19, 20, 21, 59, 60, 61, 79, 80, 81, 119, 120, 121, 240, 241,
+            ] {
+                task.title = unit.repeat(count);
+                let filename = output_filename(&task, "mp4");
+                assert!(filename.len() <= 220, "{filename}");
+                assert!(filename.ends_with(" - 7695747024182590437.mp4"));
+                for (name, suffix) in [
+                    (
+                        format!("{} [assets].info.json", sanitize_filename(&task.title)),
+                        " [assets].info.json",
+                    ),
+                    (
+                        format!(
+                            "{filename}.chapter-01-{}.mkv",
+                            sanitize_filename(&task.title)
+                        ),
+                        ".mkv",
+                    ),
+                    (format!("{}.info.json", task.title), ".info.json"),
+                ] {
+                    let bounded = bounded_filename(&name);
+                    assert!(
+                        bounded.len() <= 240 && bounded.ends_with(suffix),
+                        "{name} -> {bounded}"
+                    );
+                }
+            }
         }
     }
 
@@ -4638,12 +4826,7 @@ mod tests {
     async fn long_unicode_publication_replaces_and_recovers_with_short_journal_files() -> Result<()>
     {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.kind = "assets".into();
         let target = app.config.download_dir.join(format!(
@@ -4731,12 +4914,7 @@ mod tests {
     #[tokio::test]
     async fn failed_replacement_restores_original_media_and_sidecars() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         let target = app.config.download_dir.join("视频.mkv");
         let sidecar = target.with_extension("en.srt");
@@ -4793,12 +4971,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_failed_asset_publication_preserves_unmanaged_destinations() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.kind = "assets".into();
         let target = app.config.download_dir.join("user-notes.txt");
@@ -4837,12 +5010,7 @@ mod tests {
     -> Result<()> {
         for delete_files in [false, true] {
             let temp = tempfile::tempdir()?;
-            let app = App::open(crate::AppConfig {
-                data_dir: temp.path().join("data"),
-                download_dir: temp.path().join("output"),
-                tool_dir: None,
-            })
-            .await?;
+            let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
             let mut task = crate::tests::paused_task(Default::default());
             task.kind = "assets".into();
             let target = app.config.download_dir.join("notes.txt");
@@ -4889,12 +5057,7 @@ mod tests {
     #[tokio::test]
     async fn deletion_cleans_artifacts_left_after_a_committed_publication() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.kind = "assets".into();
         task.stage("completed", "completed", Some(100.0));
@@ -4927,12 +5090,7 @@ mod tests {
     #[tokio::test]
     async fn deletion_preserves_a_journal_that_cannot_be_recovered_safely() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.kind = "assets".into();
         let target = app.config.download_dir.join("notes.txt");
@@ -4971,12 +5129,7 @@ mod tests {
     #[tokio::test]
     async fn publication_preflight_does_not_overwrite_unmanaged_sidecars() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.kind = "assets".into();
         let target = app.config.download_dir.join("notes.txt");
@@ -5014,11 +5167,7 @@ mod tests {
     async fn committed_publication_recovers_cleanup_without_revalidating_or_rolling_back()
     -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let config = crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(temp.path(), "output");
         let app = App::open(config.clone()).await?;
         let mut task = crate::tests::paused_task(Default::default());
         let target = app.config.download_dir.join("new.mp4");
@@ -5116,12 +5265,7 @@ mod tests {
     #[tokio::test]
     async fn committed_cleanup_failure_warns_and_preserves_paths_for_a_later_retry() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.kind = "assets".into();
         let obsolete = app.config.download_dir.join("obsolete.txt");
@@ -5171,12 +5315,7 @@ mod tests {
     async fn completed_publication_is_observable_only_after_obsolete_files_are_removed()
     -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.kind = "assets".into();
         for index in 0..512 {
@@ -5231,12 +5370,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_asset_download_replaces_only_its_managed_files() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.kind = "assets".into();
         let target = app.config.download_dir.join("notes.txt");
@@ -5272,12 +5406,7 @@ mod tests {
     async fn redownload_recovers_interrupted_publication_and_preserves_changed_destinations()
     -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.kind = "assets".into();
         task.status = "cancelled".into();
@@ -5335,11 +5464,7 @@ mod tests {
     #[tokio::test]
     async fn asset_publication_is_persistent_idempotent_and_not_media() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let config = crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(temp.path(), "output");
         let app = App::open(config.clone()).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.kind = "assets".into();
@@ -5407,12 +5532,7 @@ mod tests {
     #[tokio::test]
     async fn conversion_rejects_paths_and_reports_missing_saved_inputs() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.stage("completed", "completed", Some(100.0));
         let path = app.config.download_dir.join("source.mp4");

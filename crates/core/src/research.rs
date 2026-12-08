@@ -158,6 +158,7 @@ impl App {
         Ok(value)
     }
     pub fn mcp_save_settings(&self, config: Value) -> Result<()> {
+        let _settings = self.settings_lock.lock().unwrap();
         self.db.save_mcp_settings(&config)?;
         self.emit("settings.updated", self.public_settings()?);
         Ok(())
@@ -183,6 +184,13 @@ impl App {
         let mut value = self.db.settings()?["downloadOptions"].clone();
         if !value.is_object() {
             value = json!({});
+        }
+        if let Ok(options) = DownloadOptions::parse_preferences(value.clone())
+            && options.require_selected_format().is_err()
+        {
+            // The MCP service has no interactive format picker.
+            value.as_object_mut().unwrap().remove("content_mode");
+            value["contentMode"] = json!("video");
         }
         Ok(value)
     }
@@ -1163,12 +1171,7 @@ mod tests {
     async fn task_recovery_projection_keeps_conflicts_public_without_paths_or_source_urls()
     -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.url = "https://example.test/watch?token=private-source".into();
         task.priority = 42;
@@ -1287,12 +1290,7 @@ mod tests {
     #[tokio::test]
     async fn source_resolution_is_per_app_and_requires_exactly_one_input() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "downloads")).await?;
         let reference =
             app.remember_research_source("https://example.test/item?id=42&token=private");
         assert_eq!(

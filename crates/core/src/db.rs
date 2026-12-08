@@ -40,6 +40,21 @@ fn task_record(db: &Connection, id: &str, state: &str, media: Option<&str>) -> R
     }
     Ok(task)
 }
+
+fn index_download(db: &Connection, task: &Task) -> Result<()> {
+    let key = if task.kind == "assets" || task.kind == "media" && !task.conversion {
+        crate::download_key(&task.url).ok()
+    } else {
+        None
+    };
+    db.prepare_cached(
+        "INSERT INTO download_keys VALUES(?1,?2,?3)
+         ON CONFLICT(task_id) DO UPDATE SET kind=excluded.kind, key=excluded.key",
+    )?
+    .execute(params![task.id, task.kind, key])?;
+    Ok(())
+}
+
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         let connection = Connection::open(path)?;
@@ -50,7 +65,8 @@ impl Database {
         );
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+             PRAGMA temp_store=MEMORY;",
         )?;
         if version == 0 {
             connection.execute_batch("BEGIN IMMEDIATE;
@@ -61,7 +77,9 @@ impl Database {
         }
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS task_logs(seq INTEGER PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,timestamp TEXT NOT NULL,level TEXT NOT NULL,message TEXT NOT NULL);
-             CREATE INDEX IF NOT EXISTS task_logs_by_task ON task_logs(task_id,seq);",
+             CREATE INDEX IF NOT EXISTS task_logs_by_task ON task_logs(task_id,seq);
+             CREATE TEMP TABLE download_keys(task_id TEXT PRIMARY KEY,kind TEXT NOT NULL,key TEXT) WITHOUT ROWID;
+             CREATE INDEX temp.download_keys_by_source ON download_keys(kind,key);",
         )?;
         Ok(Self {
             connection: Mutex::new(connection),
@@ -88,11 +106,56 @@ impl Database {
                 ))
             })?
             .map(|r| {
+                #[cfg(test)]
+                self.task_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (id, state, media) = r?;
                 task_record(&db, &id, &state, media.as_deref())
             })
             .collect()
     }
+
+    pub fn restore_tasks(&self) -> Result<Vec<Task>> {
+        // App::open holds the data lock, and task runners start after this index is rebuilt.
+        let tasks = self.tasks_including_retained()?;
+        let mut db = self.connection.lock().unwrap();
+        let transaction = db.transaction()?;
+        for task in &tasks {
+            index_download(&transaction, task)?;
+        }
+        transaction.commit()?;
+        Ok(tasks)
+    }
+
+    pub fn download_candidate(&self, kind: &str, key: &str) -> Result<Option<Task>> {
+        let db = self.connection.lock().unwrap();
+        let mut query = db.prepare_cached(
+            "SELECT tasks.id,tasks.state,media.record FROM download_keys
+             JOIN tasks ON tasks.id=download_keys.task_id LEFT JOIN media ON media.task_id=tasks.id
+             WHERE download_keys.kind=?1 AND download_keys.key=?2 ORDER BY tasks.rowid DESC",
+        )?;
+        let mut rows = query.query(params![kind, key])?;
+        let mut newest = None;
+        while let Some(row) = rows.next()? {
+            #[cfg(test)]
+            self.task_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (id, state, media): (String, String, Option<String>) =
+                (row.get(0)?, row.get(1)?, row.get(2)?);
+            let task = task_record(&db, &id, &state, media.as_deref())?;
+            if kind == "assets" && task.status == "retained" {
+                continue;
+            }
+            if task.is_reusable_download() {
+                return Ok(Some(task));
+            }
+            if newest.is_none() {
+                newest = Some(task);
+            }
+        }
+        Ok(newest)
+    }
+
     pub fn task(&self, id: &str) -> Result<Task> {
         #[cfg(test)]
         self.task_reads
@@ -115,6 +178,7 @@ impl Database {
             "INSERT INTO tasks VALUES(?1,?2)",
             params![task.id, serde_json::to_string(task)?],
         )?;
+        index_download(&transaction, task)?;
         crate::task_logs::record_changes(&transaction, None, task)?;
         transaction.commit()?;
         Ok(())
@@ -133,6 +197,12 @@ impl Database {
             params![task.id, serde_json::to_string(task)?],
         )?;
         ensure!(changed == 1, "Task does not exist");
+        if previous.url != task.url
+            || previous.kind != task.kind
+            || previous.conversion != task.conversion
+        {
+            index_download(&transaction, task)?;
+        }
         crate::task_logs::record_changes(&transaction, Some(&previous), task)?;
         transaction.commit()?;
         Ok(())
@@ -185,8 +255,10 @@ impl Database {
                 "UPDATE tasks SET state=?2 WHERE id=?1",
                 params![task.id, serde_json::to_string(&task)?],
             )?;
+            index_download(&transaction, &task)?;
         } else {
             transaction.execute("DELETE FROM tasks WHERE id=?1", [&task.id])?;
+            transaction.execute("DELETE FROM download_keys WHERE task_id=?1", [&task.id])?;
         }
         if delete_media {
             transaction.execute("DELETE FROM media WHERE task_id=?1", [&task.id])?;
@@ -359,10 +431,13 @@ impl Database {
                 }
             }
         }
-        transaction.execute(
+        let updated = transaction.execute(
             "UPDATE tasks SET state=?2 WHERE id=?1",
             params![task.id, serde_json::to_string(task)?],
         )?;
+        if updated != 0 {
+            index_download(&transaction, task)?;
+        }
         transaction.commit()?;
         Ok(media)
     }

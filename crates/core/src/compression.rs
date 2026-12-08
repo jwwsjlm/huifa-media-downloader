@@ -2910,12 +2910,7 @@ mod tests {
     #[tokio::test]
     async fn analysis_progress_uses_each_scans_first_timestamp_as_its_origin() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         task.status = "processing".into();
         app.db.insert_task(&task)?;

@@ -416,7 +416,16 @@ fn allowed_command(command: &str) -> bool {
 }
 
 fn validate_host_args(args: &Value) -> HttpResult<()> {
-    for options in [&args["options"], &args["settings"]["downloadOptions"]] {
+    for options in [&args["options"], &args["settings"]["downloadOptions"]]
+        .into_iter()
+        .chain(
+            args["plans"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|plan| &plan["options"]),
+        )
+    {
         for key in ["processingTempDir", "processing_temp_dir"] {
             if options
                 .get(key)
@@ -1443,11 +1452,21 @@ mod tests {
         let body: Value =
             serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
         let csrf = body["csrfToken"].as_str().unwrap();
-        for (command, expected) in [
-            ("snapshot", StatusCode::OK),
-            ("tasks.logs", StatusCode::BAD_REQUEST),
-            ("media.file", StatusCode::FORBIDDEN),
-            ("sql.execute", StatusCode::FORBIDDEN),
+        for (command, args, expected) in [
+            ("snapshot", json!({}), StatusCode::OK),
+            ("tasks.logs", json!({}), StatusCode::BAD_REQUEST),
+            ("media.file", json!({}), StatusCode::FORBIDDEN),
+            ("sql.execute", json!({}), StatusCode::FORBIDDEN),
+            (
+                "tasks.add",
+                json!({"plans":[{"url":"invalid"}]}),
+                StatusCode::OK,
+            ),
+            (
+                "tasks.add",
+                json!({"plans":[{"url":"invalid"},{"url":"https://example.invalid/video","options":{"processingTempDir":"/etc"}}]}),
+                StatusCode::BAD_REQUEST,
+            ),
         ] {
             let response = router
                 .clone()
@@ -1460,19 +1479,31 @@ mod tests {
                         .header("cookie", &cookie)
                         .header("x-csrf-token", csrf)
                         .header("content-type", "application/json")
-                        .body(Body::from(json!({"command":command,"args":{}}).to_string()))?,
+                        .body(Body::from(
+                            json!({"command":command,"args":args}).to_string(),
+                        ))?,
                 )
                 .await?;
             assert_eq!(response.status(), expected);
-            if command == "snapshot" {
-                let body: Value =
-                    serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
-                assert!(body["value"]["tasks"].is_array());
-                assert!(!body.to_string().contains("test-password"));
-            } else if command == "tasks.logs" {
-                let body: Value =
-                    serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
-                assert!(body.to_string().contains("An ID is required"));
+            let body: Value =
+                serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+            match (command, expected) {
+                ("snapshot", _) => {
+                    assert!(body["value"]["tasks"].is_array());
+                    assert!(!body.to_string().contains("test-password"));
+                }
+                ("tasks.logs", _) => assert!(body.to_string().contains("An ID is required")),
+                ("tasks.add", StatusCode::OK) => {
+                    assert_eq!(body["value"]["ids"], json!([]));
+                    assert_eq!(body["value"]["issues"][0]["url"], "invalid");
+                }
+                ("tasks.add", StatusCode::BAD_REQUEST) => {
+                    assert!(
+                        body.to_string()
+                            .contains("temporary paths are managed by the web host")
+                    );
+                }
+                _ => {}
             }
         }
         let response = router

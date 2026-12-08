@@ -12,11 +12,13 @@ it('formats real completion times locally to minutes using case-sensitive tokens
 });
 
 it.each([
-  [3840, 2160, '4K'], [2160, 3840, '4K'], [3840, 1600, '4K'],
-  [1920, 1080, '1080p'], [1080, 1920, '1080p'], [720, 1280, '720p'], [2560, 1440, '1440p'],
+  [7680, 4320, '8K'], [3840, 2160, '4K'], [3840, 1600, '4K'],
+  [2560, 1440, '1440p'], [1920, 1080, '1080p'], [1280, 720, '720p'], [640, 360, '360p'],
 ])('labels actual %s × %s resolution as %s in either orientation', (width, height, quality) => {
   expect(mediaQuality({ width, height })).toBe(quality);
+  expect(mediaQuality({ width: height, height: width })).toBe(quality);
   expect(dimensions({ width, height })).toBe(`${width} × ${height}`);
+  expect(dimensions({ width: height, height: width })).toBe(`${height} × ${width}`);
 });
 it('keeps absent actual metadata unknown and formats file bytes and fractional FPS', () => {
   expect(mediaQuality()).toBe('—'); expect(mediaQuality({ height: 2160 })).toBe('—');

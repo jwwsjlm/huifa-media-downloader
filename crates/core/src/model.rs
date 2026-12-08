@@ -186,6 +186,16 @@ impl Default for DownloadOptions {
 
 impl DownloadOptions {
     pub fn parse(value: Value) -> Result<Self> {
+        let options = Self::parse_preferences(value)?;
+        options.require_selected_format()?;
+        Ok(options)
+    }
+
+    pub(crate) fn parse_preferences(value: Value) -> Result<Self> {
+        ensure!(
+            value.is_null() || value.is_object(),
+            "Download options must be an object"
+        );
         let mut options: Self =
             serde_json::from_value(if value.is_null() { json!({}) } else { value })?;
         if (9..=32).contains(&options.fragment_concurrent) {
@@ -195,11 +205,26 @@ impl DownloadOptions {
         if options.filename_template == "%(title)s [%(id)s].%(ext)s" {
             options.filename_template = "%(title)s.%(ext)s".into();
         }
-        options.validate()?;
+        options.validate_preferences()?;
         Ok(options)
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_preferences()?;
+        self.require_selected_format()
+    }
+
+    pub(crate) fn require_selected_format(&self) -> Result<()> {
+        ensure!(
+            self.content_mode != "manual"
+                || !self.format_id.is_empty()
+                || !self.video_format_id.is_empty(),
+            "Manual mode requires an explicitly selected format"
+        );
+        Ok(())
+    }
+
+    fn validate_preferences(&self) -> Result<()> {
         for (name, value, allowed) in [
             (
                 "contentMode",
@@ -345,12 +370,6 @@ impl DownloadOptions {
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)),
                 "Invalid format ID"
-            );
-        }
-        if self.content_mode == "manual" {
-            ensure!(
-                !self.format_id.is_empty() || !self.video_format_id.is_empty(),
-                "Manual mode requires an explicitly selected format"
             );
         }
         for language in self.languages() {
@@ -618,6 +637,64 @@ pub(crate) struct Task {
 }
 
 impl Task {
+    pub(crate) fn queued(
+        id: String,
+        url: String,
+        options: DownloadOptions,
+        tools: std::collections::HashMap<String, PathBuf>,
+    ) -> Self {
+        Self {
+            id,
+            kind: "media".into(),
+            files: vec![],
+            url,
+            title: "Waiting for metadata".into(),
+            thumbnail: None,
+            size: None,
+            transfer_bytes: vec![],
+            source_info: None,
+            media_info: None,
+            status: "queued".into(),
+            stage: "queued".into(),
+            steps: vec![],
+            step_index: None,
+            progress: 0.0,
+            stage_progress: None,
+            stage_indeterminate: true,
+            speed: None,
+            eta: None,
+            error: None,
+            warnings: vec![],
+            created_at: chrono::Utc::now().to_rfc3339(),
+            completed_at: None,
+            options,
+            download_dir: None,
+            output_path: None,
+            previous_outputs: vec![],
+            cookie_snapshot: None,
+            proxy_snapshot: None,
+            manifest: None,
+            publication: None,
+            destination: None,
+            priority: 0,
+            live: false,
+            conversion: false,
+            compression: None,
+            tools,
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "queued" | "probing" | "downloading" | "waiting_processing" | "processing"
+        )
+    }
+
+    pub(crate) fn is_reusable_download(&self) -> bool {
+        self.is_pending() || self.status == "paused"
+    }
+
     pub fn public(&self) -> Value {
         let downloaded_bytes = (!self.transfer_bytes.is_empty())
             .then(|| {
@@ -1072,6 +1149,7 @@ mod tests {
         assert_eq!(options.audio_track, "all");
         assert_eq!(parse_time(&options.section_start).unwrap(), Some(62.5));
         assert!(DownloadOptions::parse(json!({"unknownRequestedFeature":true})).is_err());
+        assert!(DownloadOptions::parse(json!([])).is_err());
         assert!(DownloadOptions::parse(json!({"sectionStart":"10","sectionEnd":"3"})).is_err());
         assert!(DownloadOptions::parse(json!({"embedSubtitles":true})).is_err());
         assert_eq!(parse_rate("1.5MiB"), Some(1572864));

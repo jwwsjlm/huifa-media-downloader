@@ -315,15 +315,17 @@ impl Entry {
 }
 
 pub(crate) fn append(db: &Connection, id: &str, entry: &Entry) -> Result<()> {
-    db.execute(
+    db.prepare_cached(
         "INSERT INTO task_logs(task_id,timestamp,level,message) VALUES(?1,?2,?3,?4)",
-        params![id, entry.timestamp, entry.level, entry.message],
-    )?;
+    )?
+    .execute(params![id, entry.timestamp, entry.level, entry.message])?;
     // Keep one extra row so the response can report that older entries were dropped.
-    db.execute(
-        "DELETE FROM task_logs WHERE task_id=?1 AND seq NOT IN (SELECT seq FROM task_logs WHERE task_id=?1 ORDER BY seq DESC LIMIT ?2)",
-        params![id, LIMIT + 1],
-    )?;
+    db.prepare_cached(
+        "DELETE FROM task_logs WHERE task_id=?1 AND seq <= (
+            SELECT seq FROM task_logs WHERE task_id=?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2
+        )",
+    )?
+    .execute(params![id, LIMIT + 1])?;
     Ok(())
 }
 
@@ -579,16 +581,11 @@ mod tests {
         assert!(writer.worker.lock().unwrap().is_none());
         Ok(())
     }
-    use crate::AppConfig;
 
     #[tokio::test]
     async fn raw_task_logs_keep_all_output_paginate_and_survive_restart() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let config = AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(root.path(), "downloads");
         let app = App::open(config.clone()).await?;
         let task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
@@ -681,12 +678,7 @@ mod tests {
     async fn task_logs_record_transitions_errors_and_warnings_without_progress_spam() -> Result<()>
     {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         task.stage("downloading", "downloading_video", Some(1.0));
@@ -726,14 +718,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_log_pruning_keeps_the_ordered_suffix_for_each_interleaved_task() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
+        let tasks = [0, 1].map(|_| crate::tests::paused_task(Default::default()));
+        let counts = [LIMIT - 1, LIMIT + 3];
+        for task in &tasks {
+            app.db.insert_task(task)?;
+        }
+        for n in 0..counts[1] {
+            for (task, count) in tasks.iter().zip(counts) {
+                if n < count {
+                    app.db
+                        .append_task_log(&task.id, &Entry::new("info", &n.to_string()))?;
+                }
+            }
+        }
+        for (task, count) in tasks.iter().zip(counts) {
+            let logs = app.db.task_logs(&task.id)?;
+            assert_eq!(logs.len(), (count + 2).min(LIMIT + 1));
+            if count < LIMIT {
+                assert!(logs[0].message.starts_with("Task status:"));
+                assert!(logs[1].message.starts_with("Download settings:"));
+            }
+            let tail = &logs[logs.len().saturating_sub(count)..];
+            for (n, entry) in ((count - tail.len())..count).zip(tail) {
+                assert_eq!(entry.message, n.to_string());
+            }
+        }
+        app.shutdown().await
+    }
+
+    #[tokio::test]
     async fn raw_task_logs_preserve_secrets_paths_and_honestly_label_legacy_errors() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         for message in [
@@ -803,12 +822,7 @@ mod tests {
     #[tokio::test]
     async fn raw_process_log_records_the_complete_command_stdout_stderr_and_exit() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         #[cfg(windows)]
@@ -875,12 +889,7 @@ mod tests {
     #[tokio::test]
     async fn cancelling_a_raw_logged_process_drains_its_final_partial_line() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -931,12 +940,7 @@ mod tests {
     #[tokio::test]
     async fn retained_media_keeps_its_log_until_the_media_is_deleted() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let mut task = crate::tests::paused_task(Default::default());
         let path = app.config.download_dir.join("kept.mp4");
         std::fs::write(&path, b"kept source")?;

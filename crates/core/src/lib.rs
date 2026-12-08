@@ -37,7 +37,8 @@ pub use model::{AppConfig, CompressionOptions, DownloadOptions, Event, redact_ur
 use model::{Task, text, validate_url};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -57,7 +58,35 @@ struct Runtime {
     handle: JoinHandle<()>,
 }
 
-type SlotQueues = HashMap<&'static str, Vec<(String, u64, u64)>>;
+type SlotQueues = HashMap<&'static str, VecDeque<SlotWaiter>>;
+
+struct SlotWaiter {
+    id: String,
+    priority: u64,
+    ticket: u64,
+    changed: Arc<Notify>,
+}
+impl SlotWaiter {
+    fn order(&self) -> (Reverse<u64>, u64) {
+        (Reverse(self.priority), self.ticket)
+    }
+}
+
+fn update_slot(queue: &mut VecDeque<SlotWaiter>, update: impl FnOnce(&mut VecDeque<SlotWaiter>)) {
+    let previous = queue
+        .front()
+        .map(|waiter| (waiter.ticket, waiter.changed.clone()));
+    update(queue);
+    let next = queue.front();
+    if previous.as_ref().map(|(ticket, _)| *ticket) != next.map(|waiter| waiter.ticket) {
+        if let Some((_, changed)) = previous {
+            changed.notify_one();
+        }
+        if let Some(waiter) = next {
+            waiter.changed.notify_one();
+        }
+    }
+}
 
 struct ProbeQuery<'a> {
     app: &'a App,
@@ -65,24 +94,34 @@ struct ProbeQuery<'a> {
     token: CancellationToken,
 }
 
+#[derive(Default)]
+struct RequestQueries {
+    active: HashMap<String, CancellationToken>,
+    cancelled_batches: VecDeque<String>,
+}
+
 struct QueuedSlot<'a> {
     app: &'a App,
     slot: &'static str,
-    ticket: u64,
+    ticket: Option<u64>,
 }
 impl Drop for QueuedSlot<'_> {
     fn drop(&mut self) {
-        if let Some(queue) = self.app.queued_slots.lock().unwrap().get_mut(self.slot) {
-            queue.retain(|(_, _, ticket)| *ticket != self.ticket);
+        if let Some(ticket) = self.ticket {
+            let mut queues = self.app.queued_slots.lock().unwrap();
+            if let Some(queue) = queues.get_mut(self.slot) {
+                update_slot(queue, |queue| {
+                    queue.retain(|waiter| waiter.ticket != ticket)
+                });
+            }
         }
-        self.app.queue_changed.notify_waiters();
     }
 }
 impl Drop for ProbeQuery<'_> {
     fn drop(&mut self) {
         self.token.cancel();
         if let Some(id) = &self.id {
-            self.app.request_queries.lock().unwrap().remove(id);
+            self.app.request_queries.lock().unwrap().active.remove(id);
         }
     }
 }
@@ -111,13 +150,13 @@ pub struct App {
     pub(crate) publication_lock: tokio::sync::Mutex<()>,
     pub(crate) media_info_lock: tokio::sync::Mutex<()>,
     task_add_lock: tokio::sync::Mutex<()>,
+    settings_lock: Mutex<()>,
     task_log_lock: Arc<Mutex<()>>,
     task_log_writer: task_logs::Writer,
     active_commands: AtomicUsize,
     commands_done: Notify,
-    queue_changed: Notify,
     queued_slots: Mutex<SlotQueues>,
-    request_queries: Mutex<HashMap<String, CancellationToken>>,
+    request_queries: Mutex<RequestQueries>,
     _data_lock: std::fs::File,
 }
 
@@ -207,11 +246,11 @@ impl App {
             publication_lock: Default::default(),
             media_info_lock: Default::default(),
             task_add_lock: Default::default(),
+            settings_lock: Default::default(),
             task_log_lock,
             task_log_writer,
             active_commands: AtomicUsize::new(0),
             commands_done: Notify::new(),
-            queue_changed: Notify::new(),
             queued_slots: Default::default(),
             request_queries: Default::default(),
             _data_lock: data_lock,
@@ -226,7 +265,7 @@ impl App {
         }
         let mut restored_tasks = app
             .db
-            .tasks_including_retained()
+            .restore_tasks()
             .context("Could not read saved tasks for startup recovery")?;
         restored_tasks.sort_by(|left, right| {
             right
@@ -249,10 +288,7 @@ impl App {
                     .save_task(&task)
                     .with_context(|| format!("Could not migrate saved task {}", task.id))?;
             }
-            if matches!(
-                task.status.as_str(),
-                "queued" | "probing" | "downloading" | "waiting_processing" | "processing"
-            ) {
+            if task.is_pending() {
                 task.stage(
                     if task.manifest.is_some() {
                         "waiting_processing"
@@ -350,6 +386,31 @@ impl App {
             id => Ok(Some(self.credentials.get(id)?)),
         }
     }
+
+    fn clear_download_secrets(&self, id: &str) -> Result<()> {
+        self.credentials
+            .delete_secret(&format!("task-cookie:{id}"))?;
+        self.credentials.delete_secret(&format!("task-proxy:{id}"))
+    }
+
+    fn save_download_secrets(
+        &self,
+        id: &str,
+        cookies: Option<&str>,
+        proxy: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let save = |name, value| -> Result<String> {
+            let key = format!("task-{name}:{id}");
+            self.credentials.put_secret(&key, value)?;
+            Ok(key)
+        };
+        let cookie = cookies.map(|value| save("cookie", value)).transpose()?;
+        let proxy = (!proxy.is_empty())
+            .then(|| save("proxy", proxy))
+            .transpose()?;
+        Ok((cookie, proxy))
+    }
+
     pub(crate) fn task_cookies(&self, task: &Task) -> Result<Option<String>> {
         task.cookie_snapshot
             .as_deref()
@@ -377,12 +438,23 @@ impl App {
                 let id = value.as_str().context("requestId must be a string")?;
                 ensure!(!id.is_empty() && id.len() <= 128, "Invalid requestId");
                 let mut queries = self.request_queries.lock().unwrap();
-                ensure!(queries.len() < 64, "Too many active metadata requests");
                 ensure!(
-                    !queries.contains_key(id),
+                    queries.active.len() < 64,
+                    "Too many active metadata requests"
+                );
+                ensure!(
+                    !queries.active.contains_key(id),
                     "Metadata requestId is already active"
                 );
-                queries.insert(id.into(), token.clone());
+                if let Some(index) = queries
+                    .cancelled_batches
+                    .iter()
+                    .position(|cancelled| cancelled == id)
+                {
+                    queries.cancelled_batches.remove(index);
+                    token.cancel();
+                }
+                queries.active.insert(id.into(), token.clone());
                 Some(id.into())
             }
             None => None,
@@ -410,50 +482,53 @@ impl App {
         count: u32,
         cancel: &CancellationToken,
     ) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        let ticket = self.runner_generation.fetch_add(1, Ordering::Relaxed);
-        {
+        let changed = Arc::new(Notify::new());
+        let ticket = {
             let mut queues = self.queued_slots.lock().unwrap();
             let priority = self.db.task(id)?.priority;
-            queues
-                .entry(slot)
-                .or_default()
-                .push((id.into(), priority, ticket));
-        }
-        let _queued = QueuedSlot {
+            let ticket = self.runner_generation.fetch_add(1, Ordering::Relaxed);
+            update_slot(queues.entry(slot).or_default(), |queue| {
+                let waiter = SlotWaiter {
+                    id: id.into(),
+                    priority,
+                    ticket,
+                    changed: changed.clone(),
+                };
+                let index = queue.partition_point(|other| other.order() < waiter.order());
+                queue.insert(index, waiter);
+            });
+            ticket
+        };
+        let mut queued = QueuedSlot {
             app: self,
             slot,
-            ticket,
+            ticket: Some(ticket),
         };
-        self.queue_changed.notify_waiters();
         loop {
-            let changed = self.queue_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let first = self
-                .queued_slots
-                .lock()
-                .unwrap()
-                .get(slot)
-                .and_then(|queue| {
-                    queue
-                        .iter()
-                        .enumerate()
-                        .max_by_key(|(index, (_, priority, _))| {
-                            (*priority, std::cmp::Reverse(*index))
-                        })
-                        .map(|(_, (_, _, ticket))| *ticket)
-                });
+            let first = self.queued_slots.lock().unwrap()[slot]
+                .front()
+                .map(|waiter| waiter.ticket);
             if first == Some(ticket) {
-                tokio::select! {
+                let permit = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => break Err(anyhow::anyhow!("Operation interrupted")),
-                    _ = &mut changed => {},
-                    permit = semaphore.clone().acquire_many_owned(count) => break permit.map_err(Into::into),
+                    _ = cancel.cancelled() => bail!("Operation interrupted"),
+                    _ = changed.notified() => continue,
+                    permit = semaphore.clone().acquire_many_owned(count) => permit?,
+                };
+                let mut queues = self.queued_slots.lock().unwrap();
+                let queue = queues.get_mut(slot).unwrap();
+                // Priority may have changed while the semaphore was granting the permit.
+                if queue.front().is_some_and(|waiter| waiter.ticket == ticket) {
+                    update_slot(queue, |queue| {
+                        queue.pop_front();
+                    });
+                    queued.ticket = None;
+                    return Ok(permit);
                 }
             } else {
                 tokio::select! {
-                    _ = cancel.cancelled() => break Err(anyhow::anyhow!("Operation interrupted")),
-                    _ = &mut changed => {},
+                    _ = cancel.cancelled() => bail!("Operation interrupted"),
+                    _ = changed.notified() => {},
                 }
             }
         }
@@ -467,10 +542,10 @@ impl App {
             .context("Live capture is no longer running")
     }
     fn schedule(&self, id: &str) -> Result<()> {
-        ensure!(
-            !self.closing.load(Ordering::Acquire),
-            "Application is shutting down"
-        );
+        if self.closing.load(Ordering::Acquire) {
+            // The task has been saved and startup will resume it.
+            return Ok(());
+        }
         let mut runners = self.runners.lock().unwrap();
         if runners.get(id).is_some_and(|r| !r.handle.is_finished()) {
             return Ok(());
@@ -537,6 +612,167 @@ impl App {
         task.eta = None;
         self.save_task(&task)
     }
+
+    async fn clear_for_redownload(&self, previous: &Task) -> Result<()> {
+        self.stop_task(&previous.id, "cancelled").await?;
+        processing::prepare_redownload(self, previous).await?;
+        remove_task_directory(&self.config.data_dir.join("tasks").join(&previous.id))?;
+        if !previous.options.processing_temp_dir.is_empty() {
+            remove_task_directory(&processing::workspace(self, previous))?;
+        }
+        Ok(())
+    }
+
+    fn download_options(&self, raw_options: Option<&Value>) -> Result<DownloadOptions> {
+        let mut options =
+            DownloadOptions::parse_preferences(raw_options.cloned().unwrap_or(Value::Null))?;
+        if raw_options.and_then(|value| value.get("proxy")).is_none() {
+            options.proxy = self.download_proxy()?;
+        }
+        Ok(options)
+    }
+
+    async fn queue_media_download(
+        &self,
+        url: String,
+        key: &str,
+        options: &DownloadOptions,
+        frozen_tools: &mut Option<HashMap<String, PathBuf>>,
+        admitted_id: Option<&str>,
+    ) -> Result<Value> {
+        let previous = self.db.download_candidate("media", key)?;
+        if let Some(task) = previous
+            .as_ref()
+            .filter(|task| task.is_reusable_download() || admitted_id == Some(task.id.as_str()))
+        {
+            return Ok(json!({"id":task.id,"status":task.status,"action":"existing"}));
+        }
+        // Cache cleanup can run between plans if all tasks using this snapshot have gone away.
+        if frozen_tools
+            .as_ref()
+            .is_none_or(|paths| paths.values().any(|path| !path.is_file()))
+        {
+            *frozen_tools = Some(self.freeze_tools().await?);
+        }
+        self.admit_download(
+            "media",
+            url,
+            options.clone(),
+            previous,
+            frozen_tools.as_ref().unwrap().clone(),
+        )
+        .await
+    }
+
+    async fn admit_download(
+        &self,
+        kind: &str,
+        url: String,
+        mut options: DownloadOptions,
+        previous: Option<Task>,
+        tools: HashMap<String, PathBuf>,
+    ) -> Result<Value> {
+        let cookies = self.credential_snapshot(&options, &url)?;
+        if let Some(task) = &previous {
+            self.clear_for_redownload(task).await?;
+        }
+        let restarting = previous.is_some();
+        let (id, output_path, previous_outputs) = match previous {
+            Some(task) => {
+                let mut outputs = task.previous_outputs;
+                if kind == "assets" {
+                    if task.status == "completed"
+                        && let Some(publication) = task.publication
+                    {
+                        outputs.push(publication.target);
+                        outputs.extend(publication.auxiliary.into_iter().map(|file| file.target));
+                    }
+                    outputs.sort();
+                    outputs.dedup();
+                }
+                self.clear_download_secrets(&task.id)?;
+                (task.id, task.output_path, outputs)
+            }
+            None => (uuid::Uuid::new_v4().to_string(), None, Vec::new()),
+        };
+        let (cookie_snapshot, proxy_snapshot) =
+            self.save_download_secrets(&id, cookies.as_deref(), &options.proxy)?;
+        options.proxy.clear();
+        let task = Task {
+            kind: kind.into(),
+            download_dir: Some(self.download_directory()),
+            output_path,
+            previous_outputs,
+            cookie_snapshot,
+            proxy_snapshot,
+            ..Task::queued(id, url, options, tools)
+        };
+        if restarting {
+            self.db.save_task(&task)?;
+        } else {
+            self.db.insert_task(&task)?;
+        }
+        self.emit("task.upsert", task.public());
+        self.schedule(&task.id)?;
+        Ok(
+            json!({"id":task.id,"status":task.status,"action":if restarting {"restarted"} else {"added"}}),
+        )
+    }
+
+    async fn add_download_plans(&self, plans: &Value, args: &Value) -> Result<Value> {
+        let plans = plans.as_array().context("plans must be an array")?;
+        ensure!(
+            !plans.is_empty() && plans.len() <= 1000,
+            "Add between 1 and 1000 URLs"
+        );
+        let query = self.probe_query(args)?;
+        let mut frozen_tools = None;
+        let mut admitted = HashMap::<String, String>::new();
+        let (mut results, mut issues) = (vec![], vec![]);
+        for plan in plans {
+            let adding = tokio::select! {
+                biased;
+                _ = query.token.cancelled() => break,
+                guard = self.task_add_lock.lock() => guard,
+            };
+            let result = async {
+                let url = plan["url"].as_str().context("URL must be text")?;
+                validate_url(url)?;
+                let options = self.download_options(plan.get("options"))?;
+                options.require_selected_format()?;
+                ensure!(
+                    options.collection_mode != "all",
+                    "Expand collections before adding download plans"
+                );
+                let key = download_key(url)?;
+                let result = self
+                    .queue_media_download(
+                        url.into(),
+                        &key,
+                        &options,
+                        &mut frozen_tools,
+                        admitted.get(&key).map(String::as_str),
+                    )
+                    .await?;
+                admitted.insert(key, text(&result, "id").into());
+                Ok::<_, anyhow::Error>(result)
+            }
+            .await;
+            match result {
+                Ok(result) => results.push(result),
+                Err(reason) => issues.push(
+                    json!({"url":text(plan,"url"),"error":process::redact(&format!("{reason:#}"))}),
+                ),
+            }
+            drop(adding);
+            tokio::task::yield_now().await;
+        }
+        let ids: Vec<_> = results.iter().map(|result| &result["id"]).collect();
+        Ok(
+            json!({"ids":ids,"results":results,"issues":issues,"cancelled":query.token.is_cancelled()}),
+        )
+    }
+
     async fn delete_task(&self, id: &str, delete_files: bool) -> Result<()> {
         self.stop_task(id, "cancelled").await?;
         processing::prepare_task_deletion(self, id).await?;
@@ -604,10 +840,7 @@ impl App {
                 remove_task_directory(&directory)?;
             }
         }
-        self.credentials
-            .delete_secret(&format!("task-cookie:{id}"))?;
-        self.credentials
-            .delete_secret(&format!("task-proxy:{id}"))?;
+        self.clear_download_secrets(id)?;
         if delete_files || self.db.media_for_task(id)?.is_none() {
             self.remove_task_log(id)?;
         }
@@ -620,12 +853,7 @@ impl App {
     }
     async fn resume(&self, id: &str, retry: bool) -> Result<Value> {
         let mut task = self.db.task(id)?;
-        if retry
-            && matches!(
-                task.status.as_str(),
-                "queued" | "probing" | "downloading" | "waiting_processing" | "processing"
-            )
-        {
+        if retry && task.is_pending() {
             return Ok(task.public());
         }
         ensure!(
@@ -693,20 +921,8 @@ impl App {
         {
             self.credentials.delete_secret(key)?;
         }
-        task.cookie_snapshot = if let Some(cookie) = cookies {
-            let key = format!("task-cookie:{id}");
-            self.credentials.put_secret(&key, &cookie)?;
-            Some(key)
-        } else {
-            None
-        };
-        task.proxy_snapshot = if options.proxy.is_empty() {
-            None
-        } else {
-            let key = format!("task-proxy:{id}");
-            self.credentials.put_secret(&key, &options.proxy)?;
-            Some(key)
-        };
+        (task.cookie_snapshot, task.proxy_snapshot) =
+            self.save_download_secrets(id, cookies.as_deref(), &options.proxy)?;
         options.proxy.clear();
         task.options = options;
         task.download_dir = Some(self.download_directory());
@@ -757,19 +973,16 @@ impl App {
                 Ok(self.event_history.lock().unwrap().sync(since))
             }
             "tasks.add" => {
+                if let Some(plans) = args.get("plans") {
+                    return self.add_download_plans(plans, &args).await;
+                }
                 let urls = args["urls"].as_array().context("urls must be an array")?;
                 ensure!(
                     !urls.is_empty() && urls.len() <= 1000,
                     "Add between 1 and 1000 URLs"
                 );
-                let raw_options = args.get("options").cloned().unwrap_or(json!({}));
-                let mut options = DownloadOptions::parse(raw_options.clone())?;
-                if raw_options.get("proxy").is_none() {
-                    options.proxy = self
-                        .credentials
-                        .secret("downloadProxy")?
-                        .unwrap_or_default();
-                }
+                let options = self.download_options(args.get("options"))?;
+                options.require_selected_format()?;
                 let mut frozen_tools = None;
                 let mut validated = Vec::new();
                 for url in urls {
@@ -805,148 +1018,19 @@ impl App {
                     validated = expanded;
                 }
                 let _adding = self.task_add_lock.lock().await;
-                let mut existing: HashMap<String, Vec<String>> = HashMap::new();
-                for task in self.db.tasks_including_retained()? {
-                    if task.kind == "media"
-                        && !task.conversion
-                        && let Ok(key) = download_key(&task.url)
-                    {
-                        existing.entry(key).or_default().push(task.id);
-                    }
-                }
                 let mut added = std::collections::HashSet::new();
-                let mut ids: Vec<String> = Vec::new();
                 let mut results = Vec::new();
                 for url in validated {
                     let key = download_key(&url)?;
                     if !added.insert(key.clone()) {
                         continue;
                     }
-                    let matches = existing
-                        .remove(&key)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|id| self.db.task(&id))
-                        .collect::<Result<Vec<_>>>()?;
-                    let previous = matches
-                        .iter()
-                        .find(|task| {
-                            matches!(
-                                task.status.as_str(),
-                                "queued"
-                                    | "probing"
-                                    | "downloading"
-                                    | "waiting_processing"
-                                    | "processing"
-                                    | "paused"
-                            )
-                        })
-                        .or_else(|| matches.first())
-                        .cloned();
-                    if let Some(task) = &previous
-                        && matches!(
-                            task.status.as_str(),
-                            "queued"
-                                | "probing"
-                                | "downloading"
-                                | "waiting_processing"
-                                | "processing"
-                                | "paused"
-                        )
-                    {
-                        ids.push(task.id.clone());
-                        results
-                            .push(json!({"id":task.id,"status":task.status,"action":"existing"}));
-                        continue;
-                    }
-                    if frozen_tools.is_none() {
-                        frozen_tools = Some(self.freeze_tools().await?);
-                    }
-                    if let Some(task) = &previous {
-                        self.stop_task(&task.id, "cancelled").await?;
-                        processing::prepare_redownload(self, task).await?;
-                        remove_task_directory(&self.config.data_dir.join("tasks").join(&task.id))?;
-                        if !task.options.processing_temp_dir.is_empty() {
-                            remove_task_directory(&processing::workspace(self, task))?;
-                        }
-                    }
-                    let cookies = self.credential_snapshot(&options, &url)?;
-                    let id = previous
-                        .as_ref()
-                        .map(|task| task.id.clone())
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                    self.credentials
-                        .delete_secret(&format!("task-cookie:{id}"))?;
-                    self.credentials
-                        .delete_secret(&format!("task-proxy:{id}"))?;
-                    let cookie_snapshot = if let Some(cookie) = &cookies {
-                        let key = format!("task-cookie:{id}");
-                        self.credentials.put_secret(&key, cookie)?;
-                        Some(key)
-                    } else {
-                        None
-                    };
-                    let proxy_snapshot = if !options.proxy.is_empty() {
-                        let key = format!("task-proxy:{id}");
-                        self.credentials.put_secret(&key, &options.proxy)?;
-                        Some(key)
-                    } else {
-                        None
-                    };
-                    let mut frozen_options = options.clone();
-                    frozen_options.proxy.clear();
-                    let task = Task {
-                        kind: "media".into(),
-                        files: vec![],
-                        id,
-                        url,
-                        title: "Waiting for metadata".into(),
-                        thumbnail: None,
-                        size: None,
-                        transfer_bytes: vec![],
-                        source_info: None,
-                        media_info: None,
-                        status: "queued".into(),
-                        stage: "queued".into(),
-                        steps: vec![],
-                        step_index: None,
-                        progress: 0.0,
-                        stage_progress: None,
-                        stage_indeterminate: true,
-                        speed: None,
-                        eta: None,
-                        error: None,
-                        warnings: vec![],
-                        created_at: chrono::Utc::now().to_rfc3339(),
-                        completed_at: None,
-                        options: frozen_options,
-                        download_dir: Some(self.download_directory()),
-                        output_path: previous.as_ref().and_then(|task| task.output_path.clone()),
-                        previous_outputs: previous
-                            .as_ref()
-                            .map(|task| task.previous_outputs.clone())
-                            .unwrap_or_default(),
-                        cookie_snapshot,
-                        proxy_snapshot,
-                        manifest: None,
-                        publication: None,
-                        destination: None,
-                        priority: 0,
-                        live: false,
-                        conversion: false,
-                        compression: None,
-                        tools: frozen_tools.as_ref().unwrap().clone(),
-                    };
-                    if previous.is_some() {
-                        self.db.save_task(&task)?;
-                    } else {
-                        self.db.insert_task(&task)?;
-                    }
-                    self.emit("task.upsert", task.public());
-                    ids.push(task.id.clone());
-                    results.push(json!({"id":task.id,"status":task.status,"action":if previous.is_some() {"restarted"} else {"added"}}));
-                    self.schedule(&task.id)?;
+                    results.push(
+                        self.queue_media_download(url, &key, &options, &mut frozen_tools, None)
+                            .await?,
+                    );
                 }
+                let ids: Vec<_> = results.iter().map(|result| &result["id"]).collect();
                 Ok(if args["report"].as_bool() == Some(true) {
                     json!({"ids":ids,"results":results})
                 } else {
@@ -983,15 +1067,8 @@ impl App {
             }
             "tasks.prioritize" => {
                 let _adding = self.task_add_lock.lock().await;
-                let mut task = self.db.task(required_id(&args)?)?;
-                ensure!(
-                    matches!(
-                        task.status.as_str(),
-                        "queued" | "waiting_processing" | "paused"
-                    ) || task.stage == "waiting_live",
-                    "Only waiting tasks can be prioritized"
-                );
-                task.priority = self
+                let id = required_id(&args)?;
+                let priority = self
                     .db
                     .tasks()?
                     .iter()
@@ -1000,19 +1077,37 @@ impl App {
                     .unwrap_or(0)
                     .checked_add(1)
                     .context("Queue priority limit reached")?;
+                let mut queues = self.queued_slots.lock().unwrap();
+                let mut history = self.event_history.lock().unwrap();
+                let mut task = self.db.task(id)?;
+                ensure!(
+                    matches!(
+                        task.status.as_str(),
+                        "queued" | "waiting_processing" | "paused"
+                    ) || task.stage == "waiting_live",
+                    "Only waiting tasks can be prioritized"
+                );
+                task.priority = priority;
+                self.db.save_task(&task)?;
+                let public = task.public();
+                let _ = self
+                    .events
+                    .send(history.push("task.upsert", public.clone()));
+                drop(history);
+                for queue in queues
+                    .values_mut()
+                    .filter(|queue| queue.iter().any(|waiter| waiter.id == id))
                 {
-                    let mut queues = self.queued_slots.lock().unwrap();
-                    self.save_task(&task)?;
-                    for queue in queues.values_mut() {
-                        for (id, priority, _) in queue {
-                            if *id == task.id {
-                                *priority = task.priority;
-                            }
+                    update_slot(queue, |queue| {
+                        for waiter in queue.iter_mut().filter(|waiter| waiter.id == id) {
+                            waiter.priority = priority;
                         }
-                    }
+                        queue
+                            .make_contiguous()
+                            .sort_unstable_by_key(SlotWaiter::order);
+                    });
                 }
-                self.queue_changed.notify_waiters();
-                Ok(task.public())
+                Ok(public)
             }
             "tasks.finishLive" => {
                 let task = self.db.task(required_id(&args)?)?;
@@ -1026,10 +1121,7 @@ impl App {
             "tasks.pauseAll" => {
                 let _adding = self.task_add_lock.lock().await;
                 for task in self.db.tasks()? {
-                    if matches!(
-                        task.status.as_str(),
-                        "queued" | "probing" | "downloading" | "waiting_processing" | "processing"
-                    ) {
+                    if task.is_pending() {
                         self.stop_task(&task.id, "paused").await?;
                     }
                 }
@@ -1145,14 +1237,7 @@ impl App {
             "probe.video" | "probe.collection" => {
                 let url = text(&args, "url");
                 validate_url(url)?;
-                let raw_options = args.get("options").cloned().unwrap_or(json!({}));
-                let mut options = DownloadOptions::parse(raw_options.clone())?;
-                if raw_options.get("proxy").is_none() {
-                    options.proxy = self
-                        .credentials
-                        .secret("downloadProxy")?
-                        .unwrap_or_default();
-                }
+                let options = self.download_options(args.get("options"))?;
                 let cookies = self.credential_snapshot(&options, url)?;
                 let query = self.probe_query(&args)?;
                 if command == "probe.video" {
@@ -1165,13 +1250,28 @@ impl App {
             }
             "probe.cancel" => {
                 let id = required_id(&args)?;
-                if let Some(token) = self.request_queries.lock().unwrap().get(id) {
+                let mut queries = self.request_queries.lock().unwrap();
+                if let Some(token) = queries.active.get(id) {
                     token.cancel();
+                } else if args["pendingBatch"] == true {
+                    // A cancel can reach the core while the desktop host is still syncing cookies.
+                    ensure!(id.len() <= 128, "Invalid requestId");
+                    if !queries
+                        .cancelled_batches
+                        .iter()
+                        .any(|cancelled| cancelled == id)
+                    {
+                        if queries.cancelled_batches.len() >= 64 {
+                            queries.cancelled_batches.pop_front();
+                        }
+                        queries.cancelled_batches.push_back(id.into());
+                    }
                 }
                 Ok(json!(true))
             }
             "settings.save" => self.save_settings(args["settings"].clone()),
             "settings.preferences" => {
+                let _settings = self.settings_lock.lock().unwrap();
                 let preferences = args["preferences"]
                     .as_object()
                     .context("preferences must be an object")?;
@@ -1392,6 +1492,7 @@ impl App {
         Ok(value)
     }
     pub fn import_login_cookies(&self, name: &str, text: &str) -> Result<Value> {
+        let _settings = self.settings_lock.lock().unwrap();
         let mut settings = self.public_settings()?;
         let options = settings
             .as_object_mut()
@@ -1435,6 +1536,7 @@ impl App {
         name: &str,
         text: Option<&str>,
     ) -> Result<Option<Value>> {
+        let _settings = self.settings_lock.lock().unwrap();
         let Some((cookie, created)) = self.credentials.sync_browser(profile, name, text)? else {
             return Ok(None);
         };
@@ -1453,6 +1555,7 @@ impl App {
     }
 
     fn save_settings(&self, mut value: Value) -> Result<Value> {
+        let _settings = self.settings_lock.lock().unwrap();
         let object = value
             .as_object_mut()
             .context("settings must be an object")?;
@@ -1464,7 +1567,7 @@ impl App {
             );
         }
         if let Some(options) = object.get("downloadOptions") {
-            DownloadOptions::parse(options.clone())?;
+            DownloadOptions::parse_preferences(options.clone())?;
         }
         if let Some(enabled) = object.get("clipboardMonitoring") {
             ensure!(
@@ -1700,6 +1803,14 @@ fn macos_system_alias(path: &std::path::Path, link: &std::path::Path) -> Option<
 mod tests {
     use super::*;
 
+    pub(crate) fn test_config(root: &std::path::Path, output: &str) -> AppConfig {
+        AppConfig {
+            data_dir: root.join("data"),
+            download_dir: root.join(output),
+            tool_dir: None,
+        }
+    }
+
     #[test]
     fn owned_paths_allow_only_exact_macos_system_alias_targets() -> Result<()> {
         use std::path::Path;
@@ -1778,11 +1889,7 @@ mod tests {
     #[tokio::test]
     async fn ffmpeg_mode_defaults_to_compatibility_and_persists_only_valid_choices() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let config = AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(root.path(), "output");
         let app = App::open(config.clone()).await?;
         assert_eq!(app.public_settings()?["ffmpegMode"], "compatibility");
         app.command(
@@ -1816,11 +1923,7 @@ mod tests {
     async fn analysis_threads_settings_default_validate_persist_and_ignore_client_detection()
     -> Result<()> {
         let root = tempfile::tempdir()?;
-        let config = AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(root.path(), "output");
         let app = App::open(config.clone()).await?;
         let detected = std::thread::available_parallelism().map_or(1, |value| value.get());
         assert_eq!(app.public_settings()?["analysisThreads"], 0);
@@ -1871,11 +1974,7 @@ mod tests {
     #[tokio::test]
     async fn clipboard_monitoring_is_opt_in_validated_and_persistent() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let config = AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(root.path(), "output");
         let app = App::open(config.clone()).await?;
         assert_ne!(app.public_settings()?["clipboardMonitoring"], true);
         let saved = app
@@ -1966,12 +2065,7 @@ mod tests {
     #[tokio::test]
     async fn saved_media_info_errors_hide_storage_paths_and_preserve_task_state() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let mut task = paused_task(Default::default());
         task.stage("completed", "completed", Some(100.0));
         task.size = Some(123);
@@ -2000,12 +2094,7 @@ mod tests {
     #[tokio::test]
     async fn saved_cookie_view_reads_only_the_requested_identity() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let text = "# Netscape HTTP Cookie File\n#HttpOnly_.example.com\tTRUE\t/\tTRUE\t0\tSID\tprivate-value\n";
         let saved = app.import_login_cookies("Saved login", text)?;
         let id = saved["cookie"]["id"].as_str().unwrap();
@@ -2048,18 +2137,14 @@ mod tests {
     #[tokio::test]
     async fn independent_mcp_and_ui_saves_do_not_replay_stale_settings() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         app.mcp_save_settings(json!({"enabled":false,"autoStart":false,"port":19492}))?;
         let mut stale = app.db.settings()?;
         app.mcp_save_settings(json!({"enabled":true,"autoStart":true,"port":20492}))?;
         stale["uiLanguage"] = json!("en-US");
         app.db.save_settings(&stale)?;
         assert_eq!(app.mcp_settings()?["port"], 20492);
+        let mut events = app.subscribe();
         let barrier = Arc::new(std::sync::Barrier::new(2));
         std::thread::scope(|scope| -> Result<()> {
             let app = &app;
@@ -2085,6 +2170,11 @@ mod tests {
         assert_eq!(saved["mcp"]["autoStart"], true);
         assert_eq!(saved["saveIndex"], 31);
         assert_eq!(saved["downloadOptions"]["fragmentConcurrent"], 6);
+        let latest_settings_event = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.kind == "settings.updated")
+            .last()
+            .context("Concurrent settings writes emitted no update")?;
+        assert_eq!(latest_settings_event.data, saved);
         app.shutdown().await?;
         Ok(())
     }
@@ -2093,11 +2183,7 @@ mod tests {
     async fn ui_preferences_persist_without_overwriting_settings_or_accepting_stale_drafts()
     -> Result<()> {
         let root = tempfile::tempdir()?;
-        let config = AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(root.path(), "output");
         let app = App::open(config.clone()).await?;
         let draft = json!({"uiLanguage":"en-US","appearanceTheme":"light","completedTimeFormat":"YYMMDD HH:mm","downloadOptions":{"fragmentConcurrent":6}});
         app.command("settings.save", json!({"settings":draft}))
@@ -2159,12 +2245,7 @@ mod tests {
     #[tokio::test]
     async fn ui_preferences_reject_unknown_fields_and_non_boolean_values() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let previous = app.public_settings()?;
         for preferences in [
             json!(null),
@@ -2189,11 +2270,7 @@ mod tests {
     #[tokio::test]
     async fn saved_configuration_and_secrets_survive_reopening() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let config = AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(root.path(), "output");
         let app = App::open(config.clone()).await?;
         let options = DownloadOptions {
             quality: "1080p".into(),
@@ -2250,12 +2327,7 @@ mod tests {
     #[tokio::test]
     async fn audit_processing_folder_survives_settings_round_trip() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let folder = root.path().join("processing");
         let saved = app
             .command(
@@ -2266,12 +2338,7 @@ mod tests {
         assert_eq!(saved["downloadOptions"]["processingTempDir"], json!(folder));
         app.shutdown().await?;
         drop(app);
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let options = DownloadOptions::parse(app.public_settings()?["downloadOptions"].clone())?;
         assert_eq!(PathBuf::from(options.processing_temp_dir), folder);
         app.shutdown().await?;
@@ -2282,12 +2349,7 @@ mod tests {
     async fn audit_task_deletion_cleans_only_its_files_and_secrets_and_emits_media_removal()
     -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let processing = root.path().join("custom");
         std::fs::create_dir_all(&processing)?;
         let sentinel = processing.join("keep.txt");
@@ -2379,12 +2441,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_unfinished_records_cleans_caches_but_preserves_saved_files() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let processing = root.path().join("custom");
         std::fs::create_dir_all(&processing)?;
         let sentinel = processing.join("keep.txt");
@@ -2447,12 +2504,7 @@ mod tests {
     #[tokio::test]
     async fn batch_deletion_validates_the_complete_request_before_removing_tasks() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let task = paused_task(HashMap::new());
         app.db.insert_task(&task)?;
         for args in [
@@ -2472,12 +2524,7 @@ mod tests {
     #[tokio::test]
     async fn batch_deletion_stops_work_deduplicates_and_reports_partial_results() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         for delete_files in [false, true] {
             let mut active = paused_task(HashMap::new());
             active.status = "downloading".into();
@@ -2573,55 +2620,21 @@ mod tests {
 
     pub(super) fn paused_task(tools: HashMap<String, PathBuf>) -> Task {
         Task {
-            kind: "media".into(),
-            files: vec![],
-            id: uuid::Uuid::new_v4().to_string(),
-            url: "https://example.test/frozen.mp4".into(),
             title: "Frozen runtime".into(),
-            thumbnail: None,
-            size: None,
-            transfer_bytes: vec![],
-            source_info: None,
-            media_info: None,
             status: "paused".into(),
-            stage: "queued".into(),
-            steps: vec![],
-            step_index: None,
-            progress: 0.0,
-            stage_progress: None,
-            stage_indeterminate: true,
-            speed: None,
-            eta: None,
-            error: None,
-            warnings: vec![],
-            created_at: chrono::Utc::now().to_rfc3339(),
-            completed_at: None,
-            options: DownloadOptions::default(),
-            download_dir: None,
-            output_path: None,
-            previous_outputs: vec![],
-            cookie_snapshot: None,
-            proxy_snapshot: None,
-            manifest: None,
-            publication: None,
-            destination: None,
-            priority: 0,
-            live: false,
-            conversion: false,
-            compression: None,
-            tools,
+            ..Task::queued(
+                uuid::Uuid::new_v4().to_string(),
+                "https://example.test/frozen.mp4".into(),
+                DownloadOptions::default(),
+                tools,
+            )
         }
     }
 
     #[tokio::test]
     async fn deleting_old_task_waits_for_publication_and_preserves_replacement() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let target = app.download_directory().join("same.mp4");
         std::fs::write(&target, b"original")?;
         let mut old = paused_task(Default::default());
@@ -2835,14 +2848,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cluster_of_concurrent_aliases_has_one_new_task_and_one_frozen_plan() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut config = test_config(root.path(), "downloads");
+        let tool_dir = root.path().join("tools");
+        std::fs::create_dir(&tool_dir)?;
+        for name in ["yt-dlp", "ffmpeg", "ffprobe"] {
+            std::fs::write(
+                tool_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+                name,
+            )?;
+        }
+        config.tool_dir = Some(tool_dir);
+        let app = App::open(config).await?;
+        let _metadata = app.metadata.clone().acquire_many_owned(3).await?;
+        for index in 0..8 {
+            let video = format!("video{index:06}");
+            let urls = [
+                format!("https://youtu.be/{video}"),
+                format!("https://www.youtube.com/watch?v={video}&list=sample"),
+                format!("https://m.youtube.com/shorts/{video}/"),
+            ];
+            let aliases = urls.iter().cycle().skip(index % 3).take(urls.len());
+            let replies =
+                futures_util::future::join_all(aliases.zip(["best", "worst", "720p"]).map(
+                    |(url, quality)| {
+                        app.command(
+                            "tasks.add",
+                            json!({"urls":[url],"options":{"quality":quality},"report":true}),
+                        )
+                    },
+                ))
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            let winner = replies
+                .iter()
+                .position(|value| value["results"][0]["action"] == "added")
+                .context("No request queued a task")?;
+            let id = replies[winner]["ids"][0].as_str().unwrap();
+            for (position, report) in replies.iter().enumerate() {
+                assert_eq!(report["ids"], json!([id]));
+                assert_eq!(
+                    report["results"][0]["action"],
+                    if position == winner {
+                        "added"
+                    } else {
+                        "existing"
+                    }
+                );
+            }
+            let public = app.command("tasks.get", json!({"id":id})).await?;
+            assert_eq!(
+                public["options"]["quality"],
+                ["best", "worst", "720p"][winner]
+            );
+        }
+        assert_eq!(
+            app.command("snapshot", json!({"includeTools":false}))
+                .await?["tasks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8
+        );
+        app.shutdown().await
+    }
+
+    #[tokio::test]
     async fn legacy_default_filename_migrates_without_renaming_files_or_custom_templates()
     -> Result<()> {
         let root = tempfile::tempdir()?;
-        let config = AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(root.path(), "downloads");
         let app = App::open(config.clone()).await?;
         app.db.save_settings(&json!({"downloadOptions":{"filenameTemplate":"%(title)s [%(id)s].%(ext)s","quality":"720p"},"uiLanguage":"en-US"}))?;
         let mut task = paused_task(Default::default());
@@ -2891,12 +2968,7 @@ mod tests {
     #[tokio::test]
     async fn task_copy_preserves_original_source_and_complete_unicode_result_path() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let mut task = paused_task(Default::default());
         task.title = "【视频】中文标题".into();
         task.url = "https://example.test/play?id=42&signature=private".into();
@@ -2936,12 +3008,7 @@ mod tests {
     #[tokio::test]
     async fn task_preview_is_available_before_media_and_confined_to_its_task() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
         let mut task = paused_task(HashMap::new());
         let mut legacy = serde_json::to_value(&task)?;
         legacy.as_object_mut().unwrap().remove("thumbnail");
@@ -3118,12 +3185,7 @@ mod queue_tests {
     #[tokio::test]
     async fn queue_errors_do_not_leave_waiting_entries() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let slots = Arc::new(Semaphore::new(0));
         let cancel = CancellationToken::new();
         assert!(
@@ -3155,14 +3217,14 @@ mod queue_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queue_wakeups_do_not_read_tasks_and_keep_fifo() -> Result<()> {
         let mut wake_read_counts = Vec::new();
-        for count in [25, 50, 100] {
+        let counts: &[_] = match std::env::var("HUIFA_PERF").as_deref() {
+            Ok("5000") => &[5000; 3],
+            Ok("1") => &[2000; 5],
+            _ => &[25, 50, 100],
+        };
+        for &count in counts {
             let root = tempfile::tempdir()?;
-            let app = App::open(AppConfig {
-                data_dir: root.path().join("data"),
-                download_dir: root.path().join("output"),
-                tool_dir: None,
-            })
-            .await?;
+            let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
             let slots = Arc::new(Semaphore::new(0));
             let (sender, mut receiver) = tokio::sync::mpsc::channel(count);
             let mut ids = Vec::new();
@@ -3187,7 +3249,7 @@ mod queue_tests {
                         .lock()
                         .unwrap()
                         .get("test")
-                        .map_or(0, Vec::len)
+                        .map_or(0, VecDeque::len)
                         != ids.len()
                     {
                         tokio::task::yield_now().await;
@@ -3220,14 +3282,13 @@ mod queue_tests {
                     .lock()
                     .unwrap()
                     .get("test")
-                    .map_or(0, Vec::len)
+                    .map_or(0, VecDeque::len)
                     != count - 1
                 {
                     tokio::task::yield_now().await;
                 }
             })
             .await?;
-            app.queue_changed.notify_waiters();
             slots.add_permits(1);
             for expected in std::iter::once(&ids[count - 1]).chain(ids[1..count - 1].iter()) {
                 let (id, permit) = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
@@ -3253,21 +3314,133 @@ mod queue_tests {
         }
         assert_eq!(
             wake_read_counts,
-            vec![0; 3],
+            vec![0; counts.len()],
             "queue comparisons must not query task records"
         );
         Ok(())
     }
 
     #[tokio::test]
+    async fn queue_admission_respects_fifo_after_any_promotion_and_cancellation() -> Result<()> {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+
+        let root = tempfile::tempdir()?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
+        let tasks = [0, 0, 2, 1].map(|priority| {
+            let mut task = tests::paused_task(Default::default());
+            task.priority = priority;
+            task
+        });
+        for task in &tasks {
+            app.db.insert_task(task)?;
+        }
+        for promoted in 0..tasks.len() {
+            for cancelled in 0..=tasks.len() {
+                let slots = Arc::new(Semaphore::new(0));
+                let cancellations = tasks.each_ref().map(|_| CancellationToken::new());
+                let mut waiting = FuturesUnordered::new();
+                for (index, (task, cancel)) in tasks.iter().zip(cancellations.iter()).enumerate() {
+                    app.db.save_task(task)?;
+                    let (app, slots) = (&app, &slots);
+                    waiting.push(async move {
+                        (
+                            index,
+                            app.task_permit(&task.id, "test", slots, cancel).await,
+                        )
+                    });
+                    assert!(futures_util::poll!(waiting.next()).is_pending());
+                }
+                app.command("tasks.prioritize", json!({"id":tasks[promoted].id}))
+                    .await?;
+                if let Some(cancel) = cancellations.get(cancelled) {
+                    cancel.cancel();
+                    let (index, result) =
+                        tokio::time::timeout(Duration::from_secs(2), waiting.next())
+                            .await?
+                            .context("No cancelled task returned")?;
+                    assert_eq!(index, cancelled);
+                    assert!(result.is_err());
+                }
+                slots.add_permits(1);
+                for expected in std::iter::once(promoted)
+                    .chain([2, 3, 0, 1].into_iter().filter(|index| *index != promoted))
+                    .filter(|index| *index != cancelled)
+                {
+                    let (index, permit) =
+                        tokio::time::timeout(Duration::from_secs(2), waiting.next())
+                            .await?
+                            .context("No queued task returned")?;
+                    assert_eq!(
+                        index, expected,
+                        "promoted={promoted}, cancelled={cancelled}"
+                    );
+                    let permit = permit?;
+                    assert_eq!(slots.available_permits(), 0);
+                    drop(permit);
+                }
+                assert!(waiting.is_empty());
+                assert_eq!(slots.available_permits(), 1);
+            }
+        }
+        app.shutdown().await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prioritizing_preserves_sources_saved_while_waiting_for_the_queue() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::open(tests::test_config(root.path(), "output")).await?;
+        let mut task = tests::paused_task(Default::default());
+        task.stage("queued", "queued", None);
+        app.db.insert_task(&task)?;
+        app.db
+            .insert_task(&tests::paused_task(Default::default()))?;
+        let promote = {
+            let _queues = app.queued_slots.lock().unwrap();
+            let reads_before = app.db.task_read_count();
+            let promote = tokio::spawn({
+                let app = app.clone();
+                let args = json!({"id":task.id});
+                async move { app.command("tasks.prioritize", args).await }
+            });
+            let start = std::time::Instant::now();
+            while app.db.task_read_count() < reads_before + 2 {
+                ensure!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "Prioritization did not read the queue"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            task.manifest = Some(model::SourceManifest {
+                version: 1,
+                directory: root.path().into(),
+                files: vec![],
+                metadata: json!({"id":"saved-source"}),
+                duration: None,
+                chapters: vec![],
+                sponsor_segments: vec![],
+                output_extension: "mp4".into(),
+            });
+            task.stage("waiting_processing", "waiting_processing", None);
+            app.save_task(&task)?;
+            promote
+        };
+        assert_eq!(promote.await??["status"], "waiting_processing");
+        let saved = app.db.task(&task.id)?;
+        assert_eq!(saved.priority, 1);
+        assert_eq!(
+            saved
+                .manifest
+                .context("Saved source manifest was lost")?
+                .metadata["id"],
+            "saved-source"
+        );
+        app.shutdown().await
+    }
+
+    #[tokio::test]
     async fn retry_is_idempotent_while_queued_or_running() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let _blocked = app.metadata.clone().acquire_many_owned(3).await?;
         let mut task = tests::paused_task(Default::default());
         task.status = "failed".into();
@@ -3283,7 +3456,7 @@ mod queue_tests {
                     .lock()
                     .unwrap()
                     .get("metadata")
-                    .is_some_and(|queue| queue.iter().any(|(id, _, _)| id == &task.id))
+                    .is_some_and(|queue| queue.iter().any(|waiter| waiter.id == task.id))
                 {
                     break;
                 }
@@ -3325,11 +3498,7 @@ mod queue_tests {
     #[tokio::test]
     async fn priority_changes_real_wait_order_and_survives_restart() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let config = AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(root.path(), "output");
         let app = App::open(config.clone()).await?;
         let mut first = tests::paused_task(Default::default());
         let mut second = tests::paused_task(Default::default());
@@ -3360,7 +3529,7 @@ mod queue_tests {
                     .lock()
                     .unwrap()
                     .get("test")
-                    .map_or(0, Vec::len)
+                    .map_or(0, VecDeque::len)
                     < handles.len()
                 {
                     tokio::task::yield_now().await;
@@ -3403,12 +3572,7 @@ mod queue_tests {
         app.db.save_task(&second)?;
         app.shutdown().await?;
         drop(app);
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let mut events = app.subscribe();
         let started = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -3516,12 +3680,7 @@ mod queue_tests {
     #[tokio::test]
     async fn metadata_query_cancel_is_scoped_and_releases_registration() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
         let first = app.probe_query(&json!({"requestId":"first"}))?;
         let second = app.probe_query(&json!({"requestId":"second"}))?;
         assert!(app.probe_query(&json!({"requestId":"first"})).is_err());

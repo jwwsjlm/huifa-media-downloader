@@ -1,6 +1,6 @@
 use crate::{
     App, DownloadOptions,
-    model::{Task, text, validate_url},
+    model::{text, validate_url},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -48,145 +48,27 @@ impl App {
             options.subtitle_language = "none".into();
             options.subtitle_languages.clear();
         }
-        // Download credentials and runtimes are frozen before the task enters the queue.
-        options.proxy = self
-            .credentials
-            .secret("downloadProxy")?
-            .unwrap_or_default();
-        let key = crate::download_key(url)?;
-        let matches = self
+        options.proxy = self.download_proxy()?;
+        let previous = self
             .db
-            .tasks()?
-            .into_iter()
-            .filter(|task| {
-                task.kind == "assets" && crate::download_key(&task.url).ok().as_ref() == Some(&key)
-            })
-            .collect::<Vec<_>>();
-        let previous = matches
-            .iter()
-            .find(|task| {
-                matches!(
-                    task.status.as_str(),
-                    "queued"
-                        | "probing"
-                        | "downloading"
-                        | "waiting_processing"
-                        | "processing"
-                        | "paused"
-                )
-            })
-            .or_else(|| matches.first())
-            .cloned();
+            .download_candidate("assets", &crate::download_key(url)?)?;
         if let Some(task) = &previous
-            && matches!(
-                task.status.as_str(),
-                "queued"
-                    | "probing"
-                    | "downloading"
-                    | "waiting_processing"
-                    | "processing"
-                    | "paused"
-            )
+            && task.is_reusable_download()
         {
             return Ok(
                 json!({"taskIds":[task.id],"kind":"assets","files":task.files,"results":[{"id":task.id,"status":task.status,"action":"existing"}]}),
             );
         }
-        let tools = self.freeze_tools().await?;
-        let id = previous
-            .as_ref()
-            .map(|task| task.id.clone())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let mut previous_outputs = previous
-            .as_ref()
-            .map(|task| task.previous_outputs.clone())
-            .unwrap_or_default();
-        if let Some(task) = &previous
-            && task.status == "completed"
-            && let Some(publication) = &task.publication
-        {
-            previous_outputs.push(publication.target.clone());
-            previous_outputs.extend(publication.auxiliary.iter().map(|file| file.target.clone()));
-        }
-        previous_outputs.sort();
-        previous_outputs.dedup();
-        if let Some(task) = &previous {
-            self.stop_task(&id, "cancelled").await?;
-            crate::processing::prepare_redownload(self, task).await?;
-            crate::remove_task_directory(&self.config.data_dir.join("tasks").join(&id))?;
-            if !task.options.processing_temp_dir.is_empty() {
-                crate::remove_task_directory(&crate::processing::workspace(self, task))?;
-            }
-        }
-        self.credentials
-            .delete_secret(&format!("task-cookie:{id}"))?;
-        self.credentials
-            .delete_secret(&format!("task-proxy:{id}"))?;
-        let cookie_snapshot = self
-            .credential_snapshot(&options, url)?
-            .map(|cookie| {
-                let key = format!("task-cookie:{id}");
-                self.credentials.put_secret(&key, &cookie)?;
-                Ok::<_, anyhow::Error>(key)
-            })
-            .transpose()?;
-        let proxy_snapshot = if options.proxy.is_empty() {
-            None
-        } else {
-            let key = format!("task-proxy:{id}");
-            self.credentials.put_secret(&key, &options.proxy)?;
-            Some(key)
-        };
-        options.proxy.clear();
-        let task = Task {
-            id: id.clone(),
-            kind: "assets".into(),
-            files: vec![],
-            url: url.into(),
-            title: "Waiting for metadata".into(),
-            thumbnail: None,
-            size: None,
-            transfer_bytes: vec![],
-            source_info: None,
-            media_info: None,
-            status: "queued".into(),
-            stage: "queued".into(),
-            steps: vec![],
-            step_index: None,
-            progress: 0.0,
-            stage_progress: None,
-            stage_indeterminate: true,
-            speed: None,
-            eta: None,
-            error: None,
-            warnings: vec![],
-            created_at: chrono::Utc::now().to_rfc3339(),
-            completed_at: None,
-            options,
-            download_dir: Some(self.download_directory()),
-            output_path: previous.as_ref().and_then(|task| task.output_path.clone()),
-            previous_outputs,
-            cookie_snapshot,
-            proxy_snapshot,
-            manifest: None,
-            publication: None,
-            destination: None,
-            priority: 0,
-            live: false,
-            conversion: false,
-            compression: None,
-            tools,
-        };
-        if previous.is_some() {
-            self.db.save_task(&task)?;
-        } else {
-            self.db.insert_task(&task)?;
-        }
-        self.emit("task.upsert", task.public());
-        self.schedule(&id)?;
-        Ok(
-            json!({"taskIds":[id],"kind":"assets","files":[],"results":[{"id":id,"action":if previous.is_some(){"restarted"}else{"added"},"status":"queued"}]}),
-        )
+        let result = self
+            .admit_download(
+                "assets",
+                url.into(),
+                options,
+                previous,
+                self.freeze_tools().await?,
+            )
+            .await?;
+        Ok(json!({"taskIds":[result["id"]],"kind":"assets","files":[],"results":[result]}))
     }
 
     pub async fn research_convert_media_options(&self, id: &str, options: &Value) -> Result<Value> {
@@ -203,12 +85,7 @@ mod tests {
     #[tokio::test]
     async fn assets_reject_invalid_requests_before_freezing_tools() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "downloads")).await?;
         for assets in [
             json!([]),
             json!(["cookies"]),
@@ -231,12 +108,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_asset_tasks_keeps_or_removes_exported_files_as_requested() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "downloads")).await?;
         for delete_files in [false, true] {
             let mut task = crate::tests::paused_task(Default::default());
             task.kind = "assets".into();

@@ -19,13 +19,17 @@ describe('task delta state', () => {
     state = reducer(state, { type: 'snapshot', snapshot: { ...makeSnapshot(), tasks: [makeTask('b')] } });
     expect(state.view.taskSelection).toBe('');
   });
-  it('starts at the packaged version and accepts the connected runtime version', () => {
+  it.each(['0.2.0', buildVersion, '1.2.3'])('starts at the packaged version and accepts runtime version %s', version => {
     expect(initialState.version).toBe(buildVersion);
-    const snapshot = makeSnapshot(); snapshot.version = '1.2.3';
-    expect(reducer(initialState, { type: 'snapshot', snapshot }).version).toBe('1.2.3');
+    const snapshot = { ...makeSnapshot(), version };
+    expect(reducer(initialState, { type: 'snapshot', snapshot }).version).toBe(version);
   });
-  it('preserves runtime tools when a fast snapshot omits them', () => {
-    const snapshot = makeSnapshot(); snapshot.tools = [{ name: 'qjs', available: true, version: '0.17.0' }];
+  it.each([
+    { tools: [] },
+    { tools: [{ name: 'qjs', available: true, version: '0.17.0' }] },
+    { tools: [{ name: 'ffmpeg', available: false, error: 'missing' }, { name: 'yt-dlp', available: true, version: '2026.10.26' }] },
+  ])('preserves each runtime check result when a quick snapshot omits tools ($tools)', ({ tools }) => {
+    const snapshot = { ...makeSnapshot(), tools };
     const state = reducer(initialState, { type: 'snapshot', snapshot });
     const fast = makeSnapshot(); delete fast.tools;
     const refreshed = reducer(state, { type: 'snapshot', snapshot: fast });
@@ -90,22 +94,31 @@ describe('task delta state', () => {
     state = reducer(state, { type: 'view', patch: { quality: 'worst' } });
     state = reducer(state, { type: 'snapshot', snapshot });
     expect(state.view.quality).toBe('worst');
-    state = reducer(state, { type: 'saved', settings: { downloadOptions: { quality: '720p' } }, submitted: state.view });
+    state = reducer(state, { type: 'saved', settings: { downloadOptions: { quality: '720p' } }, submitted: state.view, ifSettingsUnchanged: state.settings });
     expect(state.view.quality).toBeNull(); expect(state.settings.downloadOptions?.quality).toBe('720p');
     expect(state.tasks.a.options.quality).toBe('best');
   });
-  it('keeps settings, download and quality edits made after a save was submitted', () => {
+  it.each([0, 1, 2, 3, 4, 5, 6, 7])('clears only the submitted drafts still current when save completes (%i)', edits => {
     let state = reducer(initialState, { type: 'setting', key: 'uiLanguage', value: 'en-US' });
     state = reducer(state, { type: 'option', key: 'quality', value: '720p' });
+    state = reducer(state, { type: 'view', patch: { quality: 'worst' } });
     const submitted = state.view;
-    state = reducer(state, { type: 'setting', key: 'appearanceTheme', value: 'light' });
-    state = reducer(state, { type: 'option', key: 'quality', value: '1080p' });
-    state = reducer(state, { type: 'view', patch: { quality: '4k' } });
-    state = reducer(state, { type: 'saved', settings: { uiLanguage: 'en-US', downloadOptions: { quality: '720p' } }, submitted });
+    if (edits & 1) state = reducer(state, { type: 'setting', key: 'appearanceTheme', value: 'light' });
+    if (edits & 2) state = reducer(state, { type: 'option', key: 'quality', value: '1080p' });
+    if (edits & 4) state = reducer(state, { type: 'view', patch: { quality: '4k' } });
+    state = reducer(state, { type: 'saved', settings: { uiLanguage: 'en-US', downloadOptions: { quality: '720p' } }, submitted, ifSettingsUnchanged: state.settings });
     expect(state.settings.downloadOptions?.quality).toBe('720p');
-    expect(state.view.settingsDraft).toEqual({ uiLanguage: 'en-US', appearanceTheme: 'light' });
-    expect(state.view.optionsDraft?.quality).toBe('1080p');
-    expect(state.view.quality).toBe('4k');
+    expect(state.view.settingsDraft).toEqual(edits & 1 ? { uiLanguage: 'en-US', appearanceTheme: 'light' } : null);
+    expect(state.view.optionsDraft).toEqual(edits & 2 ? { quality: '1080p' } : null);
+    expect(state.view.quality).toBe(edits & 4 ? '4k' : null);
+  });
+  it('keeps settings already synchronized while a save reply was in flight', () => {
+    const submitted = reducer(initialState, { type: 'option', key: 'quality', value: '720p' });
+    const latest = { downloadOptions: { quality: '4k' } };
+    const updated = reducer(submitted, { type: 'event', event: { kind: 'settings.updated', data: latest } });
+    const state = reducer(updated, { type: 'saved', settings: { downloadOptions: { quality: '720p' } }, submitted: submitted.view, ifSettingsUnchanged: submitted.settings });
+    expect(state.settings).toBe(latest);
+    expect(state.view.optionsDraft).toBeNull();
   });
   it('shows processing progress independently from downloaded input progress', () => {
     expect(taskProgress({ ...makeTask('a'), status: 'processing', progress: 100, stageProgress: 12 })).toEqual({ value: 12, indeterminate: false });

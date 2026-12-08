@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { AppProvider, useApp, type AppState } from './state';
-import { makeSnapshot, makeTask } from './test-fixtures';
+import { makeAddReport, makeSnapshot, makeTask } from './test-fixtures';
 import type { CoreEvent, UpdateStatus } from './types';
 import { version as buildVersion } from '../package.json';
 
@@ -89,7 +89,7 @@ describe('live interface stability', () => {
     render(<AppProvider><App /></AppProvider>); await screen.findByRole('listbox');
     act(() => transport.listener?.({ kind: 'task.upsert', revision: 101, data: { id: 'a', title: 'Alpha', status: 'completed' } }));
     expect(transport.notify).toHaveBeenCalledExactlyOnceWith('Download complete', 'Alpha');
-    transport.command.mockImplementation(async (name, args) => name === 'state.sync' ? { revision: 103, reset: false, events: [
+    transport.command.mockImplementation(async name => name === 'state.sync' ? { revision: 103, reset: false, events: [
       { kind: 'task.upsert', revision: 102, data: { id: 'a', title: 'Alpha', status: 'completed', mediaInfo: { width: 1920 } } },
       { kind: 'task.remove', revision: 103, data: 'a' },
     ] } : name === 'snapshot' ? snapshot : []);
@@ -158,7 +158,7 @@ describe('live interface stability', () => {
     vi.useFakeTimers(); transport.desktop = true;
     const snapshot = makeSnapshot(); snapshot.settings.downloadOptions = { contentMode: 'video', quality: '1080p', collectionMode: 'single' };
     let copied = 'plain text without a link'; transport.readClipboard.mockImplementation(async () => copied);
-    transport.command.mockImplementation(async (command, args) => command === 'snapshot' ? snapshot : command === 'settings.save' ? (snapshot.settings = args.settings) : command === 'tasks.add' ? { ids: [args.urls[0]], results: [{ id: args.urls[0], status: 'queued', action: 'added' }] } : []);
+    transport.command.mockImplementation(async (command, args) => command === 'snapshot' ? snapshot : command === 'settings.save' ? (snapshot.settings = args.settings) : command === 'tasks.add' ? makeAddReport(args.urls || args.plans.map(({ url }: { url: string }) => url)) : []);
     render(<AppProvider><App /></AppProvider>); await act(async () => {});
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
     expect(transport.readClipboard).not.toHaveBeenCalled();
@@ -171,11 +171,13 @@ describe('live interface stability', () => {
     expect(transport.command.mock.calls.some(([command]) => command === 'tasks.add')).toBe(false);
     copied = 'Watch https://youtu.be/abcdefghijk and https://youtu.be/zyxwvutsrqp';
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
-    expect(transport.command).toHaveBeenCalledWith('tasks.add', { urls: ['https://youtu.be/abcdefghijk'], options: expect.objectContaining({ quality: '1080p', collectionMode: 'single' }), report: true });
-    expect(transport.command).toHaveBeenCalledWith('tasks.add', { urls: ['https://youtu.be/zyxwvutsrqp'], options: expect.objectContaining({ quality: '1080p' }), report: true });
+    expect(transport.command).toHaveBeenCalledWith('tasks.add', {
+      plans: ['https://youtu.be/abcdefghijk', 'https://youtu.be/zyxwvutsrqp'].map(url => ({ url, options: expect.objectContaining({ quality: '1080p', collectionMode: 'single' }) })),
+      requestId: expect.any(String),
+    });
     copied = 'https://youtu.be/zyxwvutsrqp\nhttps://youtu.be/abcdefghijk\nhttps://youtu.be/abcdefghijk';
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
-    expect(transport.command.mock.calls.filter(([command]) => command === 'tasks.add')).toHaveLength(2);
+    expect(transport.command.mock.calls.filter(([command]) => command === 'tasks.add')).toHaveLength(1);
     snapshot.settings = { ...snapshot.settings, downloadOptions: { ...snapshot.settings.downloadOptions, quality: '720p' } };
     act(() => transport.listener?.({ kind: 'settings.updated', data: snapshot.settings }));
     copied = 'https://example.test/new.mp4';
@@ -225,7 +227,7 @@ describe('live interface stability', () => {
     vi.useFakeTimers(); transport.desktop = true; vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     const snapshot = makeSnapshot(); snapshot.settings.clipboardMonitoring = true;
     transport.readClipboard.mockRejectedValueOnce(new Error('Permission denied at secret-path')).mockRejectedValueOnce(new Error('Permission denied')).mockResolvedValue('https://youtu.be/abcdefghijk');
-    transport.command.mockImplementation(async (command, args) => command === 'snapshot' ? snapshot : command === 'tasks.add' ? { ids: ['new'], results: [{ id: 'new', status: 'queued', action: 'added' }] } : []);
+    transport.command.mockImplementation(async command => command === 'snapshot' ? snapshot : command === 'tasks.add' ? makeAddReport(['new']) : []);
     render(<AppProvider><App /></AppProvider>); await act(async () => {});
     expect(screen.getByRole('status').textContent).toBe('Clipboard monitoring could not read text. Check clipboard access; the app will keep trying.');
     expect(screen.queryByText(/secret-path/)).toBeNull();
@@ -247,7 +249,7 @@ describe('live interface stability', () => {
     const snapshot = makeSnapshot(); snapshot.settings.clipboardMonitoring = true;
     let finish!: (value: string) => void;
     transport.readClipboard.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })).mockResolvedValue('https://youtu.be/zyxwvutsrqp');
-    transport.command.mockImplementation(async (command, args) => command === 'snapshot' ? snapshot : command === 'tasks.add' ? { ids: ['new'], results: [{ id: 'new', status: 'queued', action: 'added' }] } : []);
+    transport.command.mockImplementation(async command => command === 'snapshot' ? snapshot : command === 'tasks.add' ? makeAddReport(['new']) : []);
     render(<AppProvider><App /></AppProvider>); await act(async () => {});
     snapshot.settings = { ...snapshot.settings, clipboardMonitoring: false };
     act(() => transport.listener?.({ kind: 'settings.updated', data: snapshot.settings }));
@@ -649,7 +651,13 @@ describe('live interface stability', () => {
     expect((await screen.findByRole('status')).textContent).toBe('Request accepted. The task will follow the queue.');
     expect(transport.command).toHaveBeenCalledWith('tasks.retry', { id: 'a' });
   });
-  it('keeps a newer running event when the retry response arrives in the same render batch', async () => {
+  it.each([
+    ['probing', 'probing', 'Reading media'],
+    ['downloading', 'download', 'Downloading'],
+    ['waiting_processing', 'waiting_processing', 'Processing queued'],
+    ['processing', 'encoding', 'Processing'],
+    ['completed', 'completed', 'Completed'],
+  ])('keeps the newer %s event when a retry response arrives in the same render batch', async (status, stage, label) => {
     const snapshot = makeSnapshot(); snapshot.tasks[0].status = 'failed';
     const queued = { ...snapshot.tasks[0], status: 'queued', stage: 'queued', error: null };
     let accept!: (value: unknown) => void;
@@ -660,10 +668,10 @@ describe('live interface stability', () => {
     fireEvent.click(detail.getByRole('button', { name: 'Retry download' }));
     await waitFor(() => expect(accept).toBeTypeOf('function'));
     await act(async () => {
-      transport.listener?.({ kind: 'task.upsert', data: { id: 'a', status: 'downloading', stage: 'download', error: null } });
+      transport.listener?.({ kind: 'task.upsert', data: { id: 'a', status, stage, error: null } });
       accept(queued);
     });
-    expect(detail.getByText('Downloading', { selector: '.badge' })).toBeTruthy();
+    expect(detail.getByText(label, { selector: '.badge' })).toBeTruthy();
     expect(detail.queryByText('Download queued')).toBeNull();
   });
   it('opens logs for the right-clicked task and retains a details entry after closing', async () => {
@@ -820,8 +828,11 @@ describe('live interface stability', () => {
       if (command === 'snapshot') return snapshot;
       if (command === 'probe.collection') return { kind: 'collection', entries };
       if (command === 'tasks.add') {
-        const task = snapshot.tasks.find(task => task.url === args.urls[0])!;
-        return { ids: [task.id], results: [{ id: task.id, status: task.status, action: 'existing' }] };
+        const results = args.plans.map(({ url }: { url: string }) => {
+          const task = snapshot.tasks.find(task => task.url === url)!;
+          return { id: task.id, status: task.status, action: 'existing' };
+        });
+        return { ids: results.map(({ id }: { id: string }) => id), results };
       }
       return true;
     });
@@ -838,8 +849,8 @@ describe('live interface stability', () => {
     expect(list.getAllByRole('option')).toHaveLength(2);
     expect(list.getByRole('option', { selected: true }).textContent).toContain('Beta');
     expect(within(screen.getByRole('complementary', { name: 'Task details' })).getByRole('button', { name: 'Resume' })).toBeTruthy();
-    expect(transport.command.mock.calls.filter(([name]) => name === 'tasks.add')).toHaveLength(2);
-    for (const entry of entries) expect(transport.command).toHaveBeenCalledWith('tasks.add', { urls: [entry.url], options: expect.any(Object), report: true });
+    expect(transport.command.mock.calls.filter(([name]) => name === 'tasks.add')).toHaveLength(1);
+    expect(transport.command).toHaveBeenCalledWith('tasks.add', { plans: entries.map(({ url }) => ({ url, options: expect.any(Object) })), requestId: expect.any(String) });
   });
   it('previews the selected local conversion container and method before submitting structured options', async () => {
     const snapshot = makeSnapshot(); snapshot.tasks[0].status = 'completed';
@@ -969,13 +980,18 @@ describe('live interface stability', () => {
   it('queues clipboard links once and preserves remaining links after a partial failure', async () => {
     let release!: (value: string) => void; const readText = vi.fn(() => new Promise<string>(resolve => { release = resolve; }));
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText } });
-    let calls = 0; transport.command.mockImplementation(async name => { if (name === 'snapshot') return makeSnapshot(); if (name === 'tasks.add') { if (++calls === 2) throw new Error('Queue fixture failed'); return { ids: ['new'], results: [{ id: 'new', status: 'queued', action: 'added' }] }; } return true; });
+    transport.command.mockImplementation(async (name, args) => {
+      if (name === 'snapshot') return makeSnapshot();
+      if (name === 'tasks.add') return { ...makeAddReport(['new']), issues: [{ url: args.plans[1].url, error: 'Queue fixture failed' }] };
+      return true;
+    });
     render(<AppProvider><App /></AppProvider>); await screen.findByRole('listbox');
     const button = screen.getByRole('button', { name: 'Download clipboard' }); fireEvent.click(button); fireEvent.click(button);
     expect(readText).toHaveBeenCalledTimes(1);
     await act(async () => release('https://youtu.be/abcdefghijk\nhttps://youtu.be/abcdefghijk\nhttps://youtu.be/zyxwvutsrqp'));
     expect(await screen.findByRole('heading', { name: 'Batch results' })).toBeTruthy();
     expect(screen.getByText('1 tasks added or located, 1 issues or decisions needed.')).toBeTruthy();
+    expect(transport.command.mock.calls.filter(([name]) => name === 'tasks.add')).toHaveLength(1);
     expect((screen.getByRole('textbox', { name: 'Download links' }) as HTMLTextAreaElement).value).toBe('https://youtu.be/zyxwvutsrqp');
     expect((button as HTMLButtonElement).disabled).toBe(false);
   });
@@ -999,20 +1015,29 @@ describe('live interface stability', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('Paste the links manually');
     expect(transport.command.mock.calls.some(([name]) => name === 'tasks.add')).toBe(false);
   });
-  it('continues a mixed batch after identification fails and summarizes the failed link', async () => {
+  it.each(['video', 'manual'])('continues a %s batch after identification fails and summarizes the failed link', async contentMode => {
     const urls = ['https://example.test/one', 'https://example.test/bad', 'https://example.test/three'];
+    const snapshot = makeSnapshot(); snapshot.settings.downloadOptions = { contentMode };
     transport.command.mockImplementation(async (name, args) => {
-      if (name === 'snapshot') return makeSnapshot();
+      if (name === 'snapshot') return snapshot;
       if (name === 'probe.collection') { if (args.url === urls[1]) throw new Error('Unreadable source'); return { kind: 'video', entries: [{ url: args.url, title: args.url }] }; }
-      if (name === 'tasks.add') return { ids: [args.urls[0]], results: [{ id: args.urls[0], status: 'queued', action: 'added' }] };
+      if (name === 'probe.video') return { title: args.url, formats: [{ formatId: 'v', vcodec: 'h264', acodec: 'none' }] };
+      if (name === 'tasks.add') return makeAddReport(args.plans.map(({ url }: { url: string }) => url));
       return true;
     });
     render(<AppProvider><App /></AppProvider>); await screen.findByRole('listbox');
     fireEvent.change(screen.getByRole('textbox', { name: 'Download links' }), { target: { value: urls.join('\n') } }); fireEvent.click(screen.getByRole('button', { name: 'Add downloads' }));
+    if (contentMode === 'manual') {
+      fireEvent.click(await screen.findByRole('button', { name: 'Next media' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Download selected items' }));
+    }
     expect(await screen.findByRole('heading', { name: 'Batch results' })).toBeTruthy();
     expect(screen.getByText('2 tasks added or located, 1 issues or decisions needed.')).toBeTruthy(); expect(screen.getByText(/View the logs for details/)).toBeTruthy();
     expect(screen.queryByText(/Unreadable source/)).toBeNull();
-    expect(transport.command.mock.calls.filter(([name]) => name === 'tasks.add').map(([, args]) => args.urls[0])).toEqual([urls[0], urls[2]]);
+    expect(transport.command).toHaveBeenCalledWith('tasks.add', {
+      plans: [urls[0], urls[2]].map(url => ({ url, options: expect.objectContaining({ ...(contentMode === 'manual' ? { videoFormatId: 'v' } : {}), collectionMode: 'single' }) })),
+      requestId: expect.any(String),
+    });
     expect((screen.getByRole('textbox', { name: 'Download links' }) as HTMLTextAreaElement).value).toBe(urls[1]);
   });
   it('cancels in-flight batch checks without adding the identified or remaining links', async () => {
@@ -1047,14 +1072,14 @@ describe('live interface stability', () => {
   });
   it('waits for the other batch tasks before reporting download failures once', async () => {
     const snapshot = makeSnapshot();
-    transport.command.mockImplementation(async (name, args) => {
+    transport.command.mockImplementation(async name => {
       if (name === 'snapshot') return snapshot;
-      if (name === 'tasks.add') { const task = args.urls[0].includes('abcdefghijk') ? snapshot.tasks[0] : snapshot.tasks[1]; return { ids: [task.id], results: [{ id: task.id, status: 'queued', action: 'added' }] }; }
+      if (name === 'tasks.add') return makeAddReport(snapshot.tasks.map(task => task.id));
       return true;
     });
     render(<AppProvider><App /></AppProvider>); await screen.findByRole('listbox');
     fireEvent.change(screen.getByRole('textbox', { name: 'Download links' }), { target: { value: 'https://youtu.be/abcdefghijk\nhttps://youtu.be/zyxwvutsrqp' } }); fireEvent.click(screen.getByRole('button', { name: 'Add downloads' }));
-    await waitFor(() => expect(transport.command.mock.calls.filter(([name]) => name === 'tasks.add')).toHaveLength(2));
+    await waitFor(() => expect(transport.command.mock.calls.filter(([name]) => name === 'tasks.add')).toHaveLength(1));
     act(() => transport.listener?.({ kind: 'task.upsert', data: { id: 'a', status: 'failed', error: 'Requirements unmet: subtitles=ja' } }));
     expect(screen.queryByRole('heading', { name: 'Batch results' })).toBeNull();
     act(() => transport.listener?.({ kind: 'task.upsert', data: { id: 'b', status: 'completed', stage: 'completed' } }));
@@ -1080,8 +1105,10 @@ describe('live interface stability', () => {
     const confirm = await screen.findByRole('button', { name: 'Download selected items' });
     await waitFor(() => expect(confirm.hasAttribute('disabled')).toBe(false));
     fireEvent.click(confirm);
-    await waitFor(() => expect(transport.command.mock.calls.filter(([command]) => command === 'tasks.add')).toHaveLength(2));
-    for (const entry of entries) expect(transport.command).toHaveBeenCalledWith('tasks.add', { urls: [entry.url], options: expect.objectContaining({ quality, contentMode: 'video', collectionMode: 'single', formatId: '', videoFormatId: '', audioFormatIds: [] }), report: true });
+    await waitFor(() => expect(transport.command).toHaveBeenCalledWith('tasks.add', {
+      plans: entries.map(({ url }) => ({ url, options: expect.objectContaining({ quality, contentMode: 'video', collectionMode: 'single', formatId: '', videoFormatId: '', audioFormatIds: [] }) })),
+      requestId: expect.any(String),
+    }));
     expect(transport.command.mock.calls.some(([command]) => command === 'probe.video')).toBe(false);
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(selector.value).toBe(quality);

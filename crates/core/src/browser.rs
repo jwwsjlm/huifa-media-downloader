@@ -150,12 +150,8 @@ mod tests {
     #[tokio::test]
     async fn saved_cookies_are_automatic_for_new_downloads() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let app = crate::App::open(crate::AppConfig {
-            data_dir: directory.path().join("data"),
-            download_dir: directory.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app =
+            crate::App::open(crate::tests::test_config(directory.path(), "downloads")).await?;
         let text =
             "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsid\tautomatic-login\n";
         app.credentials.put("Saved browser login", text)?;
@@ -174,11 +170,7 @@ mod tests {
     #[tokio::test]
     async fn automatic_login_updates_preserve_settings_and_frozen_identity() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let config = crate::AppConfig {
-            data_dir: directory.path().join("data"),
-            download_dir: directory.path().join("downloads"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(directory.path(), "downloads");
         let app = crate::App::open(config.clone()).await?;
         app.command("settings.save", json!({"settings":{"uiLanguage":"zh-CN","downloadOptions":{"cookieId":"","quality":"720p"}}})).await?;
         let text =
@@ -279,11 +271,7 @@ mod tests {
     async fn login_cookie_selection_is_persistent_and_keeps_settings_and_frozen_identity()
     -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let config = crate::AppConfig {
-            data_dir: directory.path().join("data"),
-            download_dir: directory.path().join("downloads"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(directory.path(), "downloads");
         let app = crate::App::open(config.clone()).await?;
         app.command("settings.save", json!({"settings":{"uiLanguage":"zh-CN","aiApiKey":"keep-key","downloadOptions":{"quality":"720p","proxy":"http://localhost:8080"}}})).await?;
         let first_text =
@@ -330,12 +318,8 @@ mod tests {
     #[tokio::test]
     async fn rejects_paths_and_unknown_browsers_before_running_tools() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let app = crate::App::open(crate::AppConfig {
-            data_dir: directory.path().join("data"),
-            download_dir: directory.path().join("downloads"),
-            tool_dir: None,
-        })
-        .await?;
+        let app =
+            crate::App::open(crate::tests::test_config(directory.path(), "downloads")).await?;
         assert!(
             import_browser(&app, &json!({"browser":"shell"}))
                 .await
