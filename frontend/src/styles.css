@@ -132,7 +132,7 @@ input[type=color]{padding:3px!important}
 .virtual-canvas{position:relative;width:100%;min-width:0}
 .list-row{position:absolute;left:8px;width:calc(100% - 16px);border:1px solid transparent;border-radius:8px;padding:8px 10px;display:flex;align-items:center;min-width:0;overflow:hidden;cursor:pointer;transition:background .15s,border-color .15s}
 .list-row:hover{background:var(--hover)}
-.list-row.selected{background:var(--selection);border-color:color-mix(in srgb,var(--accent) 28%,var(--border-soft));box-shadow:inset 3px 0 0 var(--accent)}
+.list-row.selected{background:var(--selection);border-color:color-mix(in srgb,var(--accent) 70%,var(--border-soft))}
 .task-row-content,.media-row-content,.collection-row-content{display:flex;align-items:center;gap:11px;width:100%;min-width:0}
 .task-columns{display:grid;grid-template-columns:minmax(120px,1.4fr) minmax(135px,1fr) 70px 58px 66px;gap:12px;align-items:center}
 .task-context-menu{position:fixed;z-index:11000;min-width:190px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:auto;padding:6px;background:var(--surface);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow);font-size:13px}
