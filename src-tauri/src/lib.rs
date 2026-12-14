@@ -246,6 +246,14 @@ fn portable_mode(executable: &std::path::Path) -> bool {
         .is_some_and(|directory| directory.join("portable.flag").is_file())
 }
 
+// linuxdeploy rewrites ELF files under usr/lib, including standalone runtimes.
+// Resolve libexec from the running binary so an AppImage uses its own mount.
+#[cfg(target_os = "linux")]
+fn linux_bundle_tools(executable: &std::path::Path) -> Option<PathBuf> {
+    let bin = executable.parent().filter(|dir| dir.ends_with("usr/bin"))?;
+    Some(bin.parent()?.join("libexec/huifa-media-downloader/tools"))
+}
+
 #[tauri::command]
 fn open_download_directory(app: tauri::AppHandle, host: State<'_, Host>) -> Result<(), String> {
     app.opener()
@@ -559,7 +567,8 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            let portable = portable_mode(&std::env::current_exe()?);
+            let executable = std::env::current_exe()?;
+            let portable = portable_mode(&executable);
             let base = std::env::var_os("HUIFA_DATA_DIR")
                 .map(PathBuf::from)
                 .unwrap_or(app.path().local_data_dir()?.join("HuifaDownloaderRust"));
@@ -571,9 +580,12 @@ pub fn run() {
                         .unwrap_or(base.join("downloads"))
                         .join("HuifaDownloaderRust"),
                 );
-            let tools = std::env::var_os("HUIFA_TOOL_DIR")
-                .map(PathBuf::from)
-                .unwrap_or(app.path().resource_dir()?.join("tools"));
+            let tools = std::env::var_os("HUIFA_TOOL_DIR").map(PathBuf::from);
+            #[cfg(target_os = "linux")]
+            let tools = tools.or_else(|| linux_bundle_tools(&executable));
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            let tools = tools.or_else(|| Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime-tools")));
+            let tools = tools.unwrap_or(app.path().resource_dir()?.join("tools"));
             let config = AppConfig {
                 data_dir: base.clone(),
                 download_dir,
@@ -771,6 +783,29 @@ fn begin_shutdown(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bundle_keeps_tools_under_its_own_install_prefix() {
+        let config: Value = serde_json::from_str(include_str!("../tauri.linux.conf.json")).unwrap();
+        assert_eq!(config["bundle"]["resources"], json!([]));
+        for root in ["/", "/tmp/.mount_Huifa", "/tmp/extracted app/下载"] {
+            let prefix = PathBuf::from(root);
+            let executable = prefix.join("usr/bin/huifa-desktop");
+            let expected = prefix.join("usr/libexec/huifa-media-downloader/tools");
+            assert_eq!(linux_bundle_tools(&executable), Some(expected.clone()));
+            let key = format!("/{}", expected.strip_prefix(&prefix).unwrap().display());
+            for kind in ["appimage", "deb"] {
+                assert_eq!(
+                    config["bundle"]["linux"][kind]["files"][&key],
+                    "../runtime-tools"
+                );
+            }
+        }
+        assert!(
+            linux_bundle_tools(std::path::Path::new("/src/target/debug/huifa-desktop")).is_none()
+        );
+    }
 
     #[test]
     fn clipboard_reads_preserve_text_skip_other_formats_and_hide_errors() {

@@ -249,6 +249,9 @@ jobs:
         run: |
           node --input-type=module -e 'import fs from "node:fs";fs.mkdirSync(".tmp",{recursive:true});fs.writeFileSync(".tmp/tauri-ci.json",JSON.stringify({build:{beforeBuildCommand:""}}));'
           node frontend/node_modules/@tauri-apps/cli/tauri.js build --config .tmp/tauri-ci.json --bundles "${{ matrix.bundles }}"
+      - name: Verify packaged Linux runtimes and QuickJS execution
+        if: runner.os == 'Linux'
+        run: node scripts/check-linux-bundle.mjs
       - name: Verify signed macOS bundle and isolated startup
         if: runner.os == 'macOS'
         run: node scripts/check-macos-bundle.mjs

@@ -1,0 +1,17 @@
+{
+  "bundle": {
+    "resources": [],
+    "linux": {
+      "appimage": {
+        "files": {
+          "/usr/libexec/huifa-media-downloader/tools": "../runtime-tools"
+        }
+      },
+      "deb": {
+        "files": {
+          "/usr/libexec/huifa-media-downloader/tools": "../runtime-tools"
+        }
+      }
+    }
+  }
+}
