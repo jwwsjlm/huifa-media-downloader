@@ -28,8 +28,8 @@ export function toolSource(tool, target) {
   if (tool === 'ffmpeg' || tool === 'ffprobe') {
     if (mac) return { repository: 'shaka-project/static-ffmpeg-binaries', name: `${tool}-osx-${arm ? 'arm64' : 'x64'}` };
     if (target === 'windows-aarch64') return tool === 'ffprobe' ? null : { repository: 'tordona/ffmpeg-win-arm64', release: compatibilityTools.ffmpeg.assets[target].version, name: compatibilityTools.ffmpeg.assets[target].name };
-    if (tool === 'ffprobe') return null; // Included in the BtbN FFmpeg archive.
-    return { repository: 'BtbN/FFmpeg-Builds', name: compatibilityTools.ffmpeg.assets[target].name };
+    if (tool === 'ffprobe') return null; // Included in the FFmpeg archive.
+    return { repository: 'FFmpeg-Builds/FFmpeg-Builds', name: compatibilityTools.ffmpeg.assets[target].name };
   }
   if (tool === 'qjs' && !mac && target !== 'windows-aarch64') return { repository: 'quickjs-ng/quickjs', name: `qjs-${target}${target.startsWith('windows-') ? '.exe' : ''}` };
   // QuickJS NG has no Windows ARM64 binary; its current macOS binaries require macOS 26.
@@ -37,7 +37,7 @@ export function toolSource(tool, target) {
   return null;
 }
 
-export function nativeExecutable(bytes, target) {
+export function nativeExecutable(bytes, target, macOS) {
   if (!targets.includes(target) || bytes.length < 32) return false;
   const arm = target.endsWith('-aarch64');
   if (target.startsWith('windows-')) {
@@ -48,8 +48,25 @@ export function nativeExecutable(bytes, target) {
   if (target.startsWith('linux-')) return bytes.subarray(0, 6).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1])) && bytes.readUInt16LE(18) === (arm ? 183 : 62);
   const magic = bytes.readUInt32BE(0);
   const cpu = arm ? 0x0100000c : 0x01000007;
-  if (magic === 0xcffaedfe) return bytes.readUInt32LE(4) === cpu;
-  if (magic === 0xfeedfacf) return bytes.readUInt32BE(4) === cpu;
+  if (magic === 0xcffaedfe || magic === 0xfeedfacf) {
+    const read = offset => magic === 0xcffaedfe ? bytes.readUInt32LE(offset) : bytes.readUInt32BE(offset);
+    if (read(4) !== cpu) return false;
+    if (!macOS) return true;
+    // Mach-O LC_VERSION_MIN_MACOSX and LC_BUILD_VERSION encode X.Y.Z as xxxx.yy.zz.
+    const [major, minor = 0, patch = 0] = macOS.split('.').map(Number);
+    const end = 32 + read(20);
+    if (end > bytes.length) return false;
+    for (let pos = 32, left = read(16); left > 0 && pos + 8 <= end; left--) {
+      const cmd = read(pos), size = read(pos + 4);
+      if (size < 8 || pos + size > end) return false;
+      if (cmd === 0x24 || cmd === 0x32) {
+        if (cmd === 0x32 ? size < 24 || read(pos + 8) !== 1 : size < 16) return false;
+        return read(pos + (cmd === 0x32 ? 12 : 8)) <= major * 65536 + minor * 256 + patch;
+      }
+      pos += size;
+    }
+    return false;
+  }
   const fat64 = magic === 0xcafebabf || magic === 0xbfbafeca;
   const little = magic === 0xbebafeca || magic === 0xbfbafeca;
   if (!fat64 && magic !== 0xcafebabe && magic !== 0xbebafeca) return false;
@@ -61,7 +78,7 @@ export function nativeExecutable(bytes, target) {
     if (u32(entry) !== cpu) continue;
     const offset = fat64 ? Number(little ? bytes.readBigUInt64LE(entry + 8) : bytes.readBigUInt64BE(entry + 8)) : u32(entry + 8);
     const size = fat64 ? Number(little ? bytes.readBigUInt64LE(entry + 16) : bytes.readBigUInt64BE(entry + 16)) : u32(entry + 12);
-    return Number.isSafeInteger(offset) && Number.isSafeInteger(size) && offset >= 8 + count * stride && size >= 32 && offset <= bytes.length - size && nativeExecutable(bytes.subarray(offset, offset + size), target);
+    return Number.isSafeInteger(offset) && Number.isSafeInteger(size) && offset >= 8 + count * stride && size >= 32 && offset <= bytes.length - size && nativeExecutable(bytes.subarray(offset, offset + size), target, macOS);
   }
   return false;
 }
@@ -89,23 +106,20 @@ export async function resolveLock() {
   // Keep the reviewed compatibility builds when refreshing other runtime components.
   const tools = { ffmpeg: structuredClone(compatibilityTools.ffmpeg), ffprobe: structuredClone(compatibilityTools.ffprobe) };
   const releases = new Map();
-  for (const tool of ['yt-dlp', 'ffmpeg', 'qjs', 'ffprobe', 'deno']) for (const target of targets) {
-    if (tool === 'ffmpeg' || tool === 'ffprobe') continue;
+  for (const tool of ['yt-dlp', 'qjs', 'deno']) for (const target of targets) {
     const source = toolSource(tool, target);
     if (!source) continue;
-    const { repository } = source;
+    const { repository, name } = source;
     const headers = { 'User-Agent': 'huifa-release', Accept: 'application/vnd.github+json' };
     if (process.env.GH_TOKEN) headers.Authorization = `Bearer ${process.env.GH_TOKEN}`;
     if (!releases.has(repository)) {
-      const response = await fetch(`https://api.github.com/repos/${repository}/releases${repository === 'BtbN/FFmpeg-Builds' ? '?per_page=10' : source.release ? `/tags/${source.release}` : '/latest'}`, { headers, signal: AbortSignal.timeout(30_000) });
+      const response = await fetch(`https://api.github.com/repos/${repository}/releases/latest`, { headers, signal: AbortSignal.timeout(30_000) });
       if (!response.ok) throw new Error(`Cannot resolve ${tool}: HTTP ${response.status}`);
-      const payload = await response.json();
-      releases.set(repository, repository === 'BtbN/FFmpeg-Builds' ? ffmpegRelease(payload).release : payload);
+      releases.set(repository, await response.json());
     }
     const release = releases.get(repository);
-    const name = source.name ?? release.assets.find(asset => asset.name.startsWith('ffmpeg-N-') && asset.name.endsWith(source.suffix))?.name;
     const record = tools[tool] ??= { repository, version: release.tag_name, assets: {} };
-    record.assets[target] = { ...assetDescriptor(repository, release, name), ...(repository === record.repository ? {} : { repository, version: release.tag_name }) };
+    record.assets[target] = assetDescriptor(repository, release, name);
   }
   return { schemaVersion: 1, tools };
 }
@@ -183,6 +197,7 @@ function extract(archive, filename, destination, members) {
 
 export async function acquire(lock, target, destination) {
   if (lock.schemaVersion !== 1 || !targets.includes(target)) throw new Error('Unsupported tool target or lock format');
+  const macOS = target.startsWith('darwin-') && JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf8')).bundle.macOS.minimumSystemVersion;
   const parent = realpathSync(tmpdir());
   const temporary = mkdtempSync(join(parent, 'huifa-rust-tools-'));
   mkdirSync(destination, { recursive: true });
@@ -214,7 +229,7 @@ export async function acquire(lock, target, destination) {
         if (!archived) copyFileSync(archive, staged); else extract(archive, filename, staged, members);
         chmodSync(staged, 0o755);
         const executable = readFileSync(staged);
-        if (!nativeExecutable(executable, target)) throw new Error(`Tool payload is not a native executable for ${target}: ${filename}`);
+        if (!nativeExecutable(executable, target, macOS)) throw new Error(`Tool is incompatible with ${target}${macOS ? ' macOS ' + macOS : ''}: ${filename}`);
         const sha256 = createHash('sha256').update(executable).digest('hex');
         files[filename] = sha256;
         if (!isFfmpegDll(filename)) receipt[name] = { version, sha256, archiveSha256: asset.sha256 };

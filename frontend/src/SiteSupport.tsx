@@ -42,7 +42,8 @@ export function SiteSupport({ input, version, t }: { input: string; version?: st
           : t('未找到此链接的专用解析支持，可能无法下载。仍可尝试通用解析；视频直链和嵌入视频可能可用。', 'No dedicated extractor matched this link; downloading may fail. You can still try generic extraction for direct media or embedded videos.')}</p>}
   </>;
   return <>
-    <div className="actions wrap"><Button icon="search" size="small" onClick={() => { setManual(singleInput(input)); setOpen(true); }}>{t('查询网站支持', 'Check website support')}</Button>{!open && notice}</div>
+    <Button icon="search" size="small" tone="text" onClick={() => { setManual(singleInput(input)); setOpen(true); }}>{t('查询网站支持', 'Check website support')}</Button>
+    {!open && notice}
     {open && <Modal title={t('查询网站支持', 'Check website support')} t={t} close={() => setOpen(false)} footer={<Button onClick={() => setOpen(false)}>{t('关闭', 'Close')}</Button>}>
       <Field label={t('网站域名或视频链接', 'Website domain or video URL')}><input autoFocus value={manual} maxLength={8192} placeholder="youtube.com" onChange={event => setManual(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }} /></Field>
       <p className="hint">{t('使用当前 yt-dlp 和内置插件进行本地匹配，不访问目标网站、不下载内容。未匹配到专用支持不等于整个网站一定无法下载。', 'Matches locally using the current yt-dlp and bundled plugins, without contacting the site or downloading content. No dedicated match does not prove the whole site is unsupported.')}</p>

@@ -791,6 +791,19 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    fn test_config(root: &std::path::Path) -> Config {
+        Config {
+            account: "admin".into(),
+            password: "test-password".into(),
+            public_origin: None,
+            data_dir: root.join("data"),
+            download_dir: root.join("downloads"),
+            tool_dir: None,
+            frontend_dir: root.join("frontend"),
+            chromium: "missing-chromium".into(),
+        }
+    }
+
     #[test]
     fn remote_version_checks_are_read_only_in_the_web_host() {
         assert!(allowed_command("tools.latest"));
@@ -842,17 +855,7 @@ mod tests {
             frontend.join("index.html"),
             "<!doctype html><title>MCP management page</title>",
         )?;
-        let server = Server::open(Config {
-            account: "admin".into(),
-            password: "test-password".into(),
-            public_origin: None,
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-            frontend_dir: frontend,
-            chromium: "missing-chromium".into(),
-        })
-        .await?;
+        let server = Server::open(test_config(root.path())).await?;
         let router = server.router();
         let page = router
             .clone()
@@ -949,17 +952,7 @@ mod tests {
     #[tokio::test]
     async fn web_and_mcp_share_only_failed_password_attempts_from_the_actual_peer() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let server = Server::open(Config {
-            account: "admin".into(),
-            password: "test-password".into(),
-            public_origin: None,
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-            frontend_dir: root.path().join("frontend"),
-            chromium: "missing-chromium".into(),
-        })
-        .await?;
+        let server = Server::open(test_config(root.path())).await?;
         server.configure_mcp(Some(true), None).await?;
         let router = server.router();
         let peer: SocketAddr = "192.0.2.1:12345".parse()?;
@@ -1111,17 +1104,7 @@ mod tests {
     #[tokio::test]
     async fn web_ui_preferences_preserve_settings_drafts_and_hide_internal_paths() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let server = Server::open(Config {
-            account: "admin".into(),
-            password: "test-password".into(),
-            public_origin: None,
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-            frontend_dir: root.path().join("frontend"),
-            chromium: "missing-chromium".into(),
-        })
-        .await?;
+        let server = Server::open(test_config(root.path())).await?;
         let private = root.path().join("private-processing");
         server
             .app
@@ -1233,17 +1216,7 @@ mod tests {
     #[tokio::test]
     async fn web_mcp_preferences_do_not_require_or_change_enabled() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let server = Server::open(Config {
-            account: "admin".into(),
-            password: "test-password".into(),
-            public_origin: None,
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-            frontend_dir: root.path().join("frontend"),
-            chromium: "missing-chromium".into(),
-        })
-        .await?;
+        let server = Server::open(test_config(root.path())).await?;
         let router = server.router();
         let (token, session) = server.auth.create_session(server.app.access.generation());
         for (body, enabled, automatic) in [
@@ -1283,14 +1256,8 @@ mod tests {
     async fn shared_password_change_revokes_sessions_and_persists() -> Result<()> {
         let root = tempfile::tempdir()?;
         let config = || Config {
-            account: "admin".into(),
             password: "admin".into(),
-            public_origin: None,
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: None,
-            frontend_dir: root.path().join("frontend"),
-            chromium: "missing-chromium".into(),
+            ..test_config(root.path())
         };
         let server = Server::open(config()).await?;
         let router = server.router();
@@ -1391,17 +1358,7 @@ mod tests {
     #[tokio::test]
     async fn protected_real_core_command_flow() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let server = Server::open(Config {
-            account: "admin".into(),
-            password: "test-password".into(),
-            public_origin: None,
-            data_dir: dir.path().join("data"),
-            download_dir: dir.path().join("downloads"),
-            tool_dir: None,
-            frontend_dir: dir.path().join("frontend"),
-            chromium: "missing-chromium".into(),
-        })
-        .await?;
+        let server = Server::open(test_config(dir.path())).await?;
         let router = server.router();
         let response = router
             .clone()

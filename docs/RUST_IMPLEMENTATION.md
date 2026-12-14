@@ -84,12 +84,15 @@ checksum downloads do not depend on the unauthenticated GitHub API quota.
 Native execution and required CLI options are checked before switching the current
 tool pointer. Failed installation leaves that pointer unchanged.
 
-Windows bundles use the GPL shared FFmpeg build from BtbN/FFmpeg-Builds. FFmpeg,
-FFprobe and all seven libav/swresample/swscale DLLs travel together in installers,
-portable packages, managed updates and frozen task snapshots. DLL bytes are hashed
-before task execution, including rejection of unlisted DLLs. Linux desktop builds
-keep static FFmpeg; container FFmpeg comes from Debian. New bundles use QuickJS-NG
-for yt-dlp's EJS scripts; existing frozen Deno tasks continue using their Deno copy.
+Windows x64 bundles use the shared GPL build from
+[FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds). FFmpeg, FFprobe
+and the DLLs listed in the runtime manifest travel together in installers, portable
+packages, managed updates and frozen task snapshots. DLL bytes are hashed before
+task execution, including rejection of unlisted DLLs. Windows ARM64 uses a static
+build. Linux desktop and container builds both use the static FFmpeg archive for
+their architecture in [the runtime lock](../runtime-tool-lock.json).
+Windows x64 and Linux bundle QuickJS-NG for yt-dlp's EJS scripts. Windows ARM64 and
+macOS bundle Deno. Existing tasks keep their frozen runtime.
 Desktop users can optionally install Deno under Tools & updates for faster YouTube
 JavaScript parsing. Installed Deno is preferred for new probes and tasks, while
 existing QuickJS snapshots retain QuickJS.

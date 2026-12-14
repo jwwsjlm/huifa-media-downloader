@@ -75,7 +75,7 @@ impl Package {
         ensure!(valid_target(&self.target), "Unsupported update platform");
         Ok(root
             .join(&self.target)
-            .join(format!("{:x}", Sha256::digest(self.signature.as_bytes()))))
+            .join(hex::encode(Sha256::digest(self.signature.as_bytes()))))
     }
 }
 

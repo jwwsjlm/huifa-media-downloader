@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
-use rand_core::OsRng;
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -181,7 +183,7 @@ fn validate_password(value: &str) -> Result<()> {
 }
 fn credentials(account: &str, password: &str) -> Result<Credentials> {
     let password_hash = Argon2::default()
-        .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+        .hash_password(password.as_bytes())
         .map_err(|_| anyhow::anyhow!("Password hashing failed"))?
         .to_string();
     Ok(Credentials {

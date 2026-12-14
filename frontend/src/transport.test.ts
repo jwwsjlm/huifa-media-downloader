@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import fc from 'fast-check';
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => tauri);
@@ -14,12 +15,67 @@ const web = async () => (await import('./transport')).host;
 const desktop = async () => { Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} }); return web(); };
 const task = { id: 'task-1', title: 'Example title', url: 'https://example.com/video' };
 
+it('backs off a lost event stream, recovers immediately online and releases all pending retries', async () => {
+  vi.useFakeTimers();
+  const sources: FakeEvents[] = [];
+  class FakeEvents {
+    onopen?: () => void;
+    onerror?: () => void;
+    onmessage?: (e: { data: string }) => void;
+    close = vi.fn();
+    constructor() { sources.push(this); }
+  }
+  vi.stubGlobal('EventSource', FakeEvents);
+  try {
+    const receive = vi.fn(), connection = vi.fn();
+    const dispose = await (await web()).subscribe(receive, connection);
+    for (const delay of [2000, 4000, 8000, 16000, 16000]) {
+      const source = sources.at(-1)!;
+      source.onerror!(); source.onerror!();
+      expect(source.close).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(delay - 1); expect(sources.at(-1)).toBe(source);
+      await vi.advanceTimersByTimeAsync(1); expect(sources.at(-1)).not.toBe(source);
+      source.onmessage!({ data: '{"kind":"stale"}' });
+    }
+    expect(receive).not.toHaveBeenCalled();
+    sources.at(-1)!.onerror!();
+    window.dispatchEvent(new Event('online'));
+    expect(sources).toHaveLength(7);
+    sources.at(-1)!.onopen!();
+    expect(connection).toHaveBeenLastCalledWith(true);
+    sources.at(-1)!.onmessage!({ data: '{"kind":"fresh"}' });
+    expect(receive).toHaveBeenCalledWith({ kind: 'fresh' });
+    sources.at(-1)!.onmessage!({ data: '{' });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(sources).toHaveLength(8);
+    sources.at(-1)!.onerror!();
+    dispose(); dispose(); window.dispatchEvent(new Event('online'));
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(sources).toHaveLength(8);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
+});
+
 it('parses JSON responses and preserves readable API errors', async () => {
   const host = await web();
   fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ value: { title: 'Example' } })));
   await expect(host.command('task.get')).resolves.toEqual({ title: 'Example' });
   fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'Task not found' }), { status: 404 }));
   await expect(host.command('task.get')).rejects.toThrow('Task not found');
+});
+
+it('keeps only the upstream status code from filtered extractor diagnostics', async () => {
+  const host = await web();
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom(401, 403, 404, 410, 416, 429, 500, 502, 503, 504),
+    fc.constantFrom('identify media or collection', 'parse video'),
+    fc.string({ maxLength: 100 }),
+    async (status, action, extra) => {
+      const message = `Failed to ${action} with yt-dlp: ERROR: HTTP Error ${status}: <HTTPError> ${extra} password=fixture-only`;
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: message }), { status: 400 }));
+      const failure = await host.command('probe.collection').catch(error => error);
+      expect((failure as Error).message).toBe(`HTTP Error ${status}`);
+    }), { seed: 20261214, numRuns: 128 });
 });
 
 it.each([
@@ -160,6 +216,19 @@ it('cancels a native read without waiting for its late result', async () => {
   const cancelled = new AbortController(); cancelled.abort();
   await expect(host.command('snapshot', {}, { signal: cancelled.signal })).rejects.toMatchObject({ name: 'AbortError' });
   expect(tauri.invoke).toHaveBeenCalledTimes(1);
+});
+
+it('returns each native reader its own cursor, epoch and snapshot options when calls overlap', async () => {
+  const host = await desktop();
+  tauri.invoke.mockImplementation(async (_, { args }) => args);
+  await fc.assert(fc.asyncProperty(fc.array(fc.record({ since: fc.nat(20), epoch: fc.constantFrom('old', 'new') }),
+    { minLength: 2, maxLength: 12 }), async args => {
+    const queries = [...args, ...args.slice().reverse()];
+    const requests = queries.map(arg => host.command('state.sync', arg));
+    expect(await Promise.all(requests)).toEqual(queries);
+    const snapshots = [true, false, true].map(includeTools => ({ includeTools }));
+    expect(await Promise.all(snapshots.map(arg => host.command('snapshot', arg)))).toEqual(snapshots);
+  }), { numRuns: 30, seed: 6742 });
 });
 
 it('reuses native state reads without retaining promise observers or abort waiters across 30 caller timeouts', async () => {

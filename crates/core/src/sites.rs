@@ -128,19 +128,7 @@ mod tests {
     #[ignore = "requires the bundled yt-dlp executable"]
     async fn installed_extractors_report_support_without_network() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: Some(
-                std::env::var_os("HUIFA_TEST_TOOLS")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| {
-                        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                            .join("../../runtime-tools")
-                    }),
-            ),
-        })
-        .await?;
+        let app = App::open(crate::tests::native_config(root.path(), "output")).await?;
         for (url, status) in [
             ("https://www.youtube.com/watch?v=jNQXAC9IVRw", "supported"),
             ("https://www.bilibili.com/video/BV1xx411c7mD", "supported"),

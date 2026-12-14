@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon } from './components';
-import { taskActions } from './task';
+import { isCompletedStatus, taskActions } from './task';
 import { host } from './transport';
 import type { Translate } from './i18n';
 import type { Run } from './App';
@@ -41,7 +41,7 @@ export function TaskContextMenu({ task, media, availability, position, trigger, 
     {taskActions(task, t).map(item => <button type="button" role="menuitem" tabIndex={-1} key={item.action} onClick={() => perform(() => action(task, item.action))}><Icon name={item.icon} />{item.label}</button>)}
     <button type="button" role="menuitem" tabIndex={-1} onClick={() => perform(() => action(task, 'logs'))}><Icon name="info" />{t('查看日志', 'View logs')}</button>
     {media && <button type="button" role="menuitem" tabIndex={-1} disabled={unavailable} onClick={() => perform(() => run(() => host.result(media.id, host.desktop ? 'reveal' : 'download')))}><Icon name={host.desktop ? 'folder' : 'download'} />{host.desktop ? t('定位结果文件', 'Reveal result file') : t('下载结果文件', 'Download result file')}</button>}
-    {media && ['completed', 'retained'].includes(task.status) && <><button type="button" role="menuitem" tabIndex={-1} disabled={unavailable} onClick={() => perform(() => action(task, 'convert'))}><Icon name="refresh" />{t('转换格式', 'Convert format')}</button>{video && <button type="button" role="menuitem" tabIndex={-1} disabled={unavailable} onClick={() => perform(() => action(task, 'compress'))}><Icon name="video" />{t('压缩视频', 'Compress video')}</button>}</>}
+    {media && isCompletedStatus(task.status) && <><button type="button" role="menuitem" tabIndex={-1} disabled={unavailable} onClick={() => perform(() => action(task, 'convert'))}><Icon name="refresh" />{t('转换格式', 'Convert format')}</button>{video && <button type="button" role="menuitem" tabIndex={-1} disabled={unavailable} onClick={() => perform(() => action(task, 'compress'))}><Icon name="video" />{t('压缩视频', 'Compress video')}</button>}</>}
     <button type="button" role="menuitem" tabIndex={-1} onClick={() => perform(() => run(() => host.copyTask(task, 'title')))}><Icon name="copy" />{t('复制视频名', 'Copy video title')}</button>
     <button type="button" role="menuitem" tabIndex={-1} onClick={() => perform(() => run(() => host.copyTask(task, 'source')))}><Icon name="copy" />{t('复制来源', 'Copy source')}</button>
     {host.desktop && <button type="button" role="menuitem" tabIndex={-1} disabled={!media} onClick={() => perform(() => run(() => host.copyTask(task, 'path')))}><Icon name="copy" />{t('复制完整路径', 'Copy full path')}</button>}

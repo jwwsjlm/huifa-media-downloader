@@ -11,6 +11,23 @@ beforeEach(() => { command.mockReset().mockImplementation(async name => name ===
 const run = (operation: () => Promise<unknown>) => { void operation(); };
 function show(proxy?: string) { const saved = vi.fn(); render(<LoginBrowser t={(_zh, en) => en} run={run} saved={saved} proxy={proxy} />); return { saved, controls: within(screen.getByRole('group', { name: 'Browser sign-in' })) }; }
 
+it.each([undefined, 'system', 'embedded'].flatMap(preferredMode =>
+  [undefined, 'https://example.test/'].flatMap(preferredUrl =>
+    [false, true].map(open => ({ preferredMode, preferredUrl, open })))))(
+  'never opens a site on startup or polling (mode=$preferredMode url=$preferredUrl active=$open)', async ({ preferredMode, preferredUrl, open }) => {
+    vi.useFakeTimers();
+    try {
+      command.mockResolvedValue({ ...(open ? active : inactive), preferredMode, preferredUrl });
+      const { controls } = show();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      const input = controls.getByLabelText('Sign-in website URL') as HTMLInputElement;
+      expect(input.value).toBe(open ? active.targetUrl : preferredUrl ?? 'https://www.youtube.com/');
+      expect(input.disabled).toBe(open);
+      expect(command.mock.calls).toEqual(Array(3).fill(['browser.login.status']));
+    } finally { vi.useRealTimers(); }
+  }
+);
+
 it('keeps one slow status poll across StrictMode, retries after settlement and stops on unmount', async () => {
   vi.useFakeTimers();
   try {
@@ -53,21 +70,27 @@ it('does not let an old poll reopen the UI or overwrite a close result, and skip
   } finally { vi.useRealTimers(); }
 });
 
-it.each(['Open built-in browser', 'Local browser sign-in'])('passes the current download proxy to %s', async button => {
-  const { controls } = show('http://127.0.0.1:7890');
-  const open = controls.getByRole('button', { name: button });
+it.each(['embedded', 'system'].flatMap(mode => [undefined, '', 'http://127.0.0.1:7890'].map(proxy => ({ mode, proxy }))))(
+  'restores $mode preferences and forwards only an explicit proxy ($proxy)', async ({ mode, proxy }) => {
+  command.mockResolvedValue({ ...inactive, preferredMode: mode, preferredUrl: 'https://example.test/' });
+  const { controls } = show(proxy);
+  const open = controls.getByRole('button', { name: mode === 'embedded' ? 'Open built-in browser' : 'Local browser sign-in' });
   await waitFor(() => expect((open as HTMLButtonElement).disabled).toBe(false));
+  expect(open.className).toContain('primary');
   fireEvent.click(open);
-  await waitFor(() => expect(command).toHaveBeenCalledWith('browser.login.open', { url: 'https://www.youtube.com/', mode: button === 'Open built-in browser' ? 'embedded' : 'system', proxy: 'http://127.0.0.1:7890' }));
+  await waitFor(() => expect(command).toHaveBeenCalledWith('browser.login.open', { url: 'https://example.test/', mode, ...(proxy === undefined ? {} : { proxy }) }));
 });
 
-it.each([undefined, ''])('preserves an omitted saved proxy or explicitly clears it (%j)', async proxy => {
-  const { controls } = show(proxy);
-  const open = controls.getByRole('button', { name: 'Open built-in browser' });
-  await waitFor(() => expect((open as HTMLButtonElement).disabled).toBe(false));
-  fireEvent.click(open);
-  await waitFor(() => expect(command).toHaveBeenCalledWith('browser.login.open', { url: 'https://www.youtube.com/', mode: 'embedded', ...(proxy === undefined ? {} : { proxy }) }));
-});
+it.each([0, 1, 64].flatMap(count => [false, true].map(active => ({ active, count }))))(
+  'shows saved state on the first status reply (active=$active count=$count)', async ({ active: open, count }) => {
+    command.mockResolvedValue({ ...(open ? active : inactive), cookie: { id: 'fixture', count } });
+    const { controls, saved } = show();
+    await waitFor(() => expect(controls.getByRole('status').textContent).toContain(`${count} cookies saved`));
+    expect(Boolean(controls.queryByRole('button', { name: 'Close sign-in window' }))).toBe(open);
+    expect(saved).not.toHaveBeenCalled();
+    expect(command).toHaveBeenCalledExactlyOnceWith('browser.login.status');
+  }
+);
 
 it('opens the native browser directly without a second dialog and syncs after it closes', async () => {
   let status: object = inactive;

@@ -1,5 +1,4 @@
 use super::*;
-use std::{path::PathBuf, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -9,15 +8,7 @@ use tokio::{
 #[ignore = "requires bundled native yt-dlp and FFmpeg; uses local fixtures only"]
 async fn native_engine_discovery_and_generic_ttml_ass_transcripts() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let tools = std::env::var_os("HUIFA_TEST_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools"));
-    let app = App::open(crate::AppConfig {
-        data_dir: root.path().join("data"),
-        download_dir: root.path().join("downloads"),
-        tool_dir: Some(tools),
-    })
-    .await?;
+    let app = App::open(crate::tests::native_config(root.path(), "downloads")).await?;
     let cancel = CancellationToken::new();
     let engine = app.research_engine(&cancel).await?;
     ensure!(
@@ -28,10 +19,58 @@ async fn native_engine_discovery_and_generic_ttml_ass_transcripts() -> Result<()
         engine::search_provider(&engine.providers, provider)?;
     }
     let repeated = app.research_engine(&cancel).await?;
+    assert!(Arc::ptr_eq(&repeated, &engine));
     ensure!(
         repeated.version == engine.version && repeated.providers == engine.providers,
         "Engine cache changed its search inventory"
     );
+    for (name, key, items) in [
+        ("list_extractors", "extractors", &engine.extractors),
+        ("list_search_providers", "providers", &engine.providers),
+    ] {
+        for query in ["", "YouTube", "unmatched-example.invalid"] {
+            let matches: Vec<_> = items
+                .iter()
+                .filter(|v| v.to_string().to_lowercase().contains(&query.to_lowercase()))
+                .collect();
+            for (offset, limit) in [(0, 1), (2, 10), (10000, 100)] {
+                let result = app
+                    .engine_result(
+                        name,
+                        &json!({"query":query,"offset":offset,"limit":limit}),
+                        &cancel,
+                    )
+                    .await?;
+                assert_eq!(result["total"], matches.len());
+                assert_eq!(
+                    result[key],
+                    json!(matches.iter().skip(offset).take(limit).collect::<Vec<_>>())
+                );
+                assert_eq!(
+                    result["nextOffset"],
+                    json!((offset + limit < matches.len()).then_some(offset + limit))
+                );
+            }
+        }
+    }
+    if std::env::var("HUIFA_PERF").as_deref() == Ok("engine") {
+        for query in ["", "youtube"] {
+            let args = json!({"query":query,"limit":10,"offset":0});
+            let mut times = Vec::new();
+            for _ in 0..11 {
+                let start = std::time::Instant::now();
+                std::hint::black_box(app.engine_result("list_extractors", &args, &cancel).await?);
+                times.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            times.drain(..2);
+            times.sort_by(f64::total_cmp);
+            println!(
+                "INVENTORY entries={} query={query:?} median_us={} samples_us={times:?}",
+                engine.extractors.len(),
+                times[4]
+            );
+        }
+    }
     let video = root.path().join("fixture.mp4");
     process::run_limited(
         &app.tool("ffmpeg")?,

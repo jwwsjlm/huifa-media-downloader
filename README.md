@@ -75,7 +75,7 @@
 
 ## 本地开发
 
-需要 Node.js 24、Rust stable 和对应平台的 Tauri 编译依赖。在仓库根目录执行：
+构建和 CI 使用 Node.js 26 LTS、Rust stable 和对应平台的 Tauri 编译依赖。以下命令在仓库根目录运行。
 
 ```sh
 npm ci --prefix frontend

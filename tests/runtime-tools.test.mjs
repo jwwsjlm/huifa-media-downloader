@@ -27,7 +27,11 @@ test('every desktop target has pinned media tools and one native JavaScript runt
       const source = toolSource(tool, target), record = lock.tools[tool], asset = record.assets[target];
       assert.equal(asset.repository ?? record.repository, source.repository);
       assert.match(asset.sha256, /^[a-f0-9]{64}$/);
-      assert.ok(asset.url.startsWith(`https://github.com/${source.repository}/releases/download/`));
+      assert.equal(asset.url, `https://github.com/${source.repository}/releases/download/${asset.version ?? record.version}/${asset.name}`);
+      if (tool === 'ffmpeg' && !target.startsWith('darwin-') && target !== 'windows-aarch64') {
+        assert.equal(source.repository, 'FFmpeg-Builds/FFmpeg-Builds');
+        assert.match(asset.name, /^ffmpeg-n7\.1\./);
+      }
       if (source.name) assert.equal(asset.name, source.name); else assert.ok(asset.name.endsWith(source.suffix));
     }
   }
@@ -79,6 +83,23 @@ test('native executable validation rejects the wrong CPU and accepts Mach-O univ
   fat.writeUInt32BE(0xfffffff0, 36);
   assert.equal(nativeExecutable(fat, 'darwin-aarch64'), false);
   assert.equal(nativeExecutable(Buffer.from('not executable'), 'darwin-aarch64'), false);
+});
+
+test('both Mac architectures reject tools requiring a newer deployment target', () => {
+  for (const [target, cpu] of [['darwin-x86_64', 0x01000007], ['darwin-aarch64', 0x0100000c]]) {
+    for (const [type, size, field] of [[0x24, 16, 8], [0x32, 24, 12]]) {
+      const payload = Buffer.alloc(32 + size);
+      payload.writeUInt32LE(0xfeedfacf); payload.writeUInt32LE(cpu, 4);
+      payload.writeUInt32LE(1, 16); payload.writeUInt32LE(size, 20);
+      payload.writeUInt32LE(type, 32); payload.writeUInt32LE(size, 36);
+      if (type === 0x32) payload.writeUInt32LE(1, 40);
+      for (const version of [0x0a0d00, 0x0f0000, 0x0f0001, 0x100000, 0x1a0000]) {
+        payload.writeUInt32LE(version, 32 + field);
+        assert.equal(nativeExecutable(payload, target, '15.0'), version <= 0x0f0000);
+        assert.equal(nativeExecutable(payload.subarray(0, 40), target, '15.0'), false);
+      }
+    }
+  }
 });
 
 test('shared FFmpeg includes every runtime DLL, excludes development files and rejects missing dependencies', () => {

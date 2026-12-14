@@ -74,8 +74,8 @@ describe('task delta state', () => {
     state = reducer(state, { type: 'view', patch: { urls: 'a draft URL', taskSearch: 'Beta', taskStatus: 'paused', taskSelection: 'a', settingsDraft: { uiLanguage: 'zh-CN' }, optionsDraft: { quality: '720p' } } });
     const previous = state;
     state = reducer(state, { type: 'event', event: { kind: 'task.upsert', data: { id: 'a', progress: 85, stageProgress: 85 } } });
-    expect(state.tasks.a.progress).toBe(85); expect(state.tasks.b).toBe(previous.tasks.b); expect(state.tasks.a).not.toBe(previous.tasks.a);
-    expect(state.view).toBe(previous.view); expect(state.taskIds).toBe(previous.taskIds); expect(previous.tasks.a.progress).toBe(1);
+    expect(state.tasks.get('a')!.progress).toBe(85); expect(state.tasks.get('b')!).toBe(previous.tasks.get('b')!); expect(state.tasks.get('a')!).not.toBe(previous.tasks.get('a')!);
+    expect(state.view).toBe(previous.view); expect(state.taskIds).toBe(previous.taskIds); expect(previous.tasks.get('a')!.progress).toBe(1);
     expect(state.taskListVersion).toBe(previous.taskListVersion); expect(state.activeTaskCount).toBe(2);
     state = reducer(state, { type: 'event', event: { kind: 'settings.updated', data: { downloadOptions: { quality: '4k' } } } });
     expect(state.view.optionsDraft).toEqual({ quality: '720p' }); expect(state.view.settingsDraft).toEqual({ uiLanguage: 'zh-CN' });
@@ -86,7 +86,7 @@ describe('task delta state', () => {
     state = reducer(state, { type: 'snapshot', snapshot: makeSnapshot() });
     expect(state.view.urls).toBe('unfinished'); expect(state.view.taskSelection).toBe('a');
     state = reducer(state, { type: 'event', event: { kind: 'task.remove', data: { id: 'a' } } });
-    expect(state.tasks.a).toBeUndefined(); expect(state.view.taskSelection).toBe(''); expect(state.taskIds).toEqual(['b']);
+    expect(state.tasks.get('a')!).toBeUndefined(); expect(state.view.taskSelection).toBe(''); expect(state.taskIds).toEqual(['b']);
   });
   it('keeps batch quality through resync and applies newly saved defaults without changing existing tasks', () => {
     const snapshot = makeSnapshot(); snapshot.tasks[0].options = { quality: 'best' };
@@ -96,7 +96,7 @@ describe('task delta state', () => {
     expect(state.view.quality).toBe('worst');
     state = reducer(state, { type: 'saved', settings: { downloadOptions: { quality: '720p' } }, submitted: state.view, ifSettingsUnchanged: state.settings });
     expect(state.view.quality).toBeNull(); expect(state.settings.downloadOptions?.quality).toBe('720p');
-    expect(state.tasks.a.options.quality).toBe('best');
+    expect(state.tasks.get('a')!.options.quality).toBe('best');
   });
   it.each([0, 1, 2, 3, 4, 5, 6, 7])('clears only the submitted drafts still current when save completes (%i)', edits => {
     let state = reducer(initialState, { type: 'setting', key: 'uiLanguage', value: 'en-US' });
@@ -143,12 +143,12 @@ describe('task delta state', () => {
   it('adds a compression command result only when a newer task event has not arrived', () => {
     const queued = { ...makeTask('compressed'), status: 'waiting_processing' as const };
     let state = reducer(initialState, { type: 'event', event: { kind: 'task.upsert', data: { ...queued } }, onlyIfTaskAbsent: true });
-    expect(state.tasks.compressed.status).toBe('waiting_processing');
+    expect(state.tasks.get('compressed')!.status).toBe('waiting_processing');
     state = reducer(state, { type: 'event', event: { kind: 'task.upsert', data: { id: 'compressed', status: 'processing', stageProgress: 42 } } });
     const updated = state;
     state = reducer(state, { type: 'event', event: { kind: 'task.upsert', data: { ...queued } }, onlyIfTaskAbsent: true });
     expect(state).toBe(updated);
-    expect(state.tasks.compressed.stageProgress).toBe(42);
+    expect(state.tasks.get('compressed')!.stageProgress).toBe(42);
   });
   it('sums only measured downloading speeds across updates, filtering, removal and resync', () => {
     let state = reducer(initialState, { type: 'snapshot', snapshot: makeSnapshot() });

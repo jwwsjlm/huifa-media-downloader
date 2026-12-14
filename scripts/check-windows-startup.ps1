@@ -28,23 +28,32 @@ public static class HuifaStartupWindows {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    public static bool IsTarget(int target, uint owner, bool visible) {
+        return visible && owner == (uint)target;
+    }
+    public static bool IsStartupError(string name, string title) {
+        return name == "#32770" && title == "Huifa Media Downloader";
+    }
+    private static bool Matches(IntPtr window, int target) {
+        uint owner;
+        GetWindowThreadProcessId(window, out owner);
+        if (!IsTarget(target, owner, IsWindowVisible(window))) return false;
+        var name = new StringBuilder(256);
+        var title = new StringBuilder(256);
+        GetClassName(window, name, name.Capacity);
+        GetWindowText(window, title, title.Capacity);
+        return IsStartupError(name.ToString(), title.ToString());
+    }
     public static IntPtr[] ErrorDialogs(int targetProcessId) {
         var found = new List<IntPtr>();
         EnumWindows(delegate(IntPtr window, IntPtr parameter) {
-            uint processId;
-            GetWindowThreadProcessId(window, out processId);
-            if (processId != (uint)targetProcessId || !IsWindowVisible(window)) return true;
-            var name = new StringBuilder(256);
-            var title = new StringBuilder(256);
-            GetClassName(window, name, name.Capacity);
-            GetWindowText(window, title, title.Capacity);
-            if (name.ToString() == "#32770" && title.ToString() == "Huifa Media Downloader") found.Add(window);
+            if (Matches(window, targetProcessId)) found.Add(window);
             return true;
         }, IntPtr.Zero);
         return found.ToArray();
     }
-    public static bool CloseErrorDialog(IntPtr window) {
-        return PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
+    public static bool CloseErrorDialog(IntPtr window, int targetProcessId) {
+        return Matches(window, targetProcessId) && PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
     }
 }
 '@
@@ -89,6 +98,15 @@ $taskNormal = $null
 $taskFailure = $null
 try {
     "Executable: $Executable" | Out-File -LiteralPath $taskReport
+    foreach ($mask in 0..15) {
+        $owner = if ($mask -band 1) { 42 } else { 43 }
+        $class = if ($mask -band 4) { '#32770' } else { '#32771' }
+        $title = if ($mask -band 8) { 'Huifa Media Downloader' } else { 'Huifa Media Downloader - other' }
+        $match = [HuifaStartupWindows]::IsTarget(42, $owner, [bool]($mask -band 2)) -and
+            [HuifaStartupWindows]::IsStartupError($class, $title)
+        if ($match -ne ($mask -eq 15)) { throw "Unexpected error dialog match for mask $mask" }
+    }
+    'PASS: 16 combinations of owner, visibility, class and title' | Add-Content -LiteralPath $taskReport
     $taskData = Join-Path $taskOutput 'normal/data'
     $taskNormal = Start-Desktop 'normal' $taskData
     $taskDeadline = [DateTime]::UtcNow.AddSeconds(45)
@@ -132,7 +150,8 @@ try {
     $taskLogText = [IO.File]::ReadAllText($taskLog)
     if ($taskLogText -notmatch 'Could not create the application data folder') { throw 'Startup log did not preserve the data-folder failure context' }
     if ((Get-FileHash -LiteralPath $taskBlocked -Algorithm SHA256).Hash -ne $taskOriginalHash) { throw 'Startup failure modified the original data-path file' }
-    if (-not [HuifaStartupWindows]::CloseErrorDialog($taskDialog)) { throw 'Could not close the target error dialog' }
+    if ([HuifaStartupWindows]::CloseErrorDialog($taskDialog, $PID)) { throw 'A different process could close the target error dialog' }
+    if (-not [HuifaStartupWindows]::CloseErrorDialog($taskDialog, $taskFailure.Process.Id)) { throw 'Could not close the target error dialog' }
     if (-not $taskFailure.Process.WaitForExit(10000)) { throw 'Desktop did not exit after its startup error was acknowledged' }
     if ($taskFailure.Process.ExitCode -eq 0) { throw 'Startup failure reported a successful exit code' }
     'PASS: native error dialog, fallback startup log, preserved original data and nonzero exit' | Add-Content -LiteralPath $taskReport

@@ -51,7 +51,6 @@ impl ServerHandler for Bridge {
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let url = std::env::var("HUIFA_MCP_URL").unwrap_or("http://127.0.0.1:19492/mcp".into());
     let parsed = reqwest::Url::parse(&url)?;
     anyhow::ensure!(

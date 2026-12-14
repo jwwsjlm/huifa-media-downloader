@@ -15,6 +15,8 @@ pub struct Event {
     pub kind: String,
     pub data: Value,
     #[serde(default)]
+    pub epoch: uuid::Uuid,
+    #[serde(default)]
     pub revision: u64,
 }
 
@@ -513,13 +515,12 @@ pub fn parse_time(value: &str) -> Result<Option<f64>> {
         return Ok(None);
     }
     ensure!(value.len() <= 24, "Invalid timestamp");
-    let parts: Vec<_> = value.split(':').collect();
-    ensure!(parts.len() <= 3, "Invalid timestamp: {value}");
     let mut time = 0.0;
-    for part in parts {
+    for (index, part) in value.split(':').enumerate() {
+        ensure!(index < 3, "Invalid timestamp: {value}");
         let v: f64 = part.parse()?;
-        ensure!(v.is_finite() && v >= 0.0, "Invalid timestamp");
         time = time * 60.0 + v;
+        ensure!(time.is_finite() && v >= 0.0, "Invalid timestamp");
     }
     Ok(Some(time))
 }
@@ -537,8 +538,15 @@ pub fn parse_rate(value: &str) -> Option<u64> {
         c if c.is_ascii_digit() => (s, 0),
         _ => return None,
     };
-    let rate = number.parse::<f64>().ok()? * 1024f64.powi(power);
-    (rate.is_finite() && rate >= 1.0 && rate <= u64::MAX as f64).then_some(rate as u64)
+    let factor = 1024u64.pow(power);
+    if let Ok(n) = number.parse::<u64>() {
+        return n.checked_mul(factor).filter(|n| *n > 0);
+    }
+    // u64::MAX rounds up to 2^64 as f64, so the upper bound is exclusive.
+    let rate = number.parse::<f64>().ok()? * factor as f64;
+    (1.0..u64::MAX as f64)
+        .contains(&rate)
+        .then_some(rate as u64)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -684,38 +692,66 @@ impl Task {
         }
     }
 
+    pub(crate) const PENDING: &[&str] = &[
+        "queued",
+        "probing",
+        "downloading",
+        "waiting_processing",
+        "processing",
+    ];
+
     pub(crate) fn is_pending(&self) -> bool {
+        Self::PENDING.contains(&self.status.as_str())
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
         matches!(
             self.status.as_str(),
-            "queued" | "probing" | "downloading" | "waiting_processing" | "processing"
+            "failed" | "processing_failed" | "paused" | "cancelled"
         )
+    }
+
+    pub(crate) fn requeue(&mut self) {
+        let stage = if self.manifest.is_some() {
+            "waiting_processing"
+        } else {
+            "queued"
+        };
+        self.stage(stage, stage, None);
     }
 
     pub(crate) fn is_reusable_download(&self) -> bool {
         self.is_pending() || self.status == "paused"
     }
 
+    pub(crate) fn transfer_totals(&self) -> (Option<u64>, Option<u64>) {
+        if self.transfer_bytes.is_empty() {
+            return (None, None);
+        }
+        let mut received = Some(0u64);
+        let mut size = Some(0u64);
+        for stream in &self.transfer_bytes {
+            received = received.and_then(|n| n.checked_add(stream.downloaded));
+            size = size.and_then(|n| n.checked_add(stream.total?));
+        }
+        (received, size)
+    }
+
     pub fn public(&self) -> Value {
-        let downloaded_bytes = (!self.transfer_bytes.is_empty())
-            .then(|| {
-                self.transfer_bytes
-                    .iter()
-                    .try_fold(0u64, |sum, item| sum.checked_add(item.downloaded))
-            })
-            .flatten();
-        let total_bytes = (!self.transfer_bytes.is_empty())
-            .then(|| {
-                self.transfer_bytes
-                    .iter()
-                    .try_fold(0u64, |sum, item| sum.checked_add(item.total?))
-            })
-            .flatten();
+        let (downloaded_bytes, total_bytes) = self.transfer_totals();
         json!({"id":self.id,"kind":self.kind,"files":self.files,"url":redact_url(&self.url),"title":self.title,"status":self.status,"stage":self.stage,"priority":self.priority,"live":self.live,"conversion":self.conversion,"compression":self.compression,"destinationConflict":self.destination.as_ref().and_then(|d| d.public_conflict()),
             "progress":self.progress,"stageProgress":self.stage_progress,"stageIndeterminate":self.stage_indeterminate,"stepIndex":self.step_index,"stepCount":self.steps.len(),
             "speed":self.speed,"eta":self.eta,"size":self.size,"downloadedBytes":downloaded_bytes,"totalBytes":total_bytes,"totalBytesEstimated":total_bytes.is_some() && self.transfer_bytes.iter().any(|item| item.estimated),"sourceInfo":self.source_info,"mediaInfo":self.media_info,"error":self.error,"warnings":self.warnings,"createdAt":self.created_at,"completedAt":self.completed_at,"options":self.options.public(),"hasThumbnail":self.thumbnail.is_some(),
             "outputPath":self.output_path.as_ref().and_then(|p|p.file_name()).map(|p|p.to_string_lossy())})
     }
     pub fn stage(&mut self, status: &str, stage: &str, percent: Option<f64>) {
+        let percent = if status == "completed" {
+            Some(100.0)
+        } else {
+            percent
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 100.0))
+        };
         self.status = status.into();
         self.stage = stage.into();
         if let Some(index) = crate::workflow::position(stage, &self.steps) {
@@ -826,7 +862,8 @@ impl Media {
         if let Some(info) = info.as_mut() {
             info.size = Some(self.size);
         }
-        json!({"id":self.id,"taskId":self.task_id,"title":self.title,"filename":self.filename,"size":self.size,"duration":self.duration,"mediaInfo":info})
+        let has_cover = self.assets.iter().any(|path| crate::tools::is_cover(path));
+        json!({"id":self.id,"taskId":self.task_id,"title":self.title,"filename":self.filename,"size":self.size,"duration":self.duration,"mediaInfo":info,"hasCover":has_cover})
     }
 }
 
@@ -966,6 +1003,79 @@ pub(crate) fn validate_url(value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    proptest::proptest! {
+        #[test]
+        fn integer_rate_limits_preserve_exact_bytes_and_reject_overflow(
+            value in proptest::num::u64::ANY, power in 0u32..=6,
+        ) {
+            let unit = ["", "K", "M", "G", "T", "P", "E"][power as usize];
+            let factor = 1024u64.pow(power);
+            for n in [value, value / factor, u64::MAX / factor] {
+                let expected = n.checked_mul(factor).filter(|rate| *rate > 0);
+                proptest::prop_assert_eq!(parse_rate(&format!("{n}{unit}")), expected);
+                proptest::prop_assert_eq!(parse_rate(&format!("{n}{unit}B")), expected);
+                if power > 0 {
+                    proptest::prop_assert_eq!(parse_rate(&format!("{n}{unit}iB")), expected);
+                }
+            }
+        }
+
+        #[test]
+        fn stage_changes_reset_rates_and_keep_progress_representable(
+            percent in proptest::prop_oneof![proptest::num::f64::ANY, -1000.0..1000.0,
+                proptest::strategy::Just(f64::INFINITY), proptest::strategy::Just(f64::NAN)],
+            complete in proptest::bool::ANY,
+        ) {
+            let mut task = crate::tests::paused_task(Default::default());
+            task.speed = Some(12.0);
+            task.eta = Some(2.0);
+            task.stage(if complete { "completed" } else { "processing" }, "merge", Some(percent));
+            let view = task.public();
+            proptest::prop_assert!(task.speed.is_none() && task.eta.is_none());
+            proptest::prop_assert_eq!(view["stageProgress"].is_null(), task.stage_indeterminate);
+            proptest::prop_assert!(task.stage_progress.is_none_or(|n| (0.0..=100.0).contains(&n)));
+            proptest::prop_assert!((0.0..=100.0).contains(&task.progress));
+            proptest::prop_assert_eq!(task.progress == 100.0, complete);
+        }
+
+        #[test]
+        fn public_cover_flag_matches_supported_assets_without_disclosing_paths(
+            extensions in proptest::collection::vec(proptest::sample::select(vec!["PNG","Jpeg","webp","jpg","vtt","mp4","txt","gif","json",""]), 0..14),
+        ) {
+            let media = Media {
+                id:"media".into(), task_id:"task".into(), title:String::new(),
+                filename:"video.mp4".into(), size:10, duration:1.0, path:"private/video.mp4".into(),
+                media_info:None, assets:extensions.iter().map(|ext| PathBuf::from(format!("private/file.{ext}"))).collect()
+            };
+            let public = media.public();
+            proptest::prop_assert_eq!(public["hasCover"].as_bool(), Some(extensions.iter().any(|e| matches!(*e,"PNG"|"Jpeg"|"webp"|"jpg"))));
+            proptest::prop_assert!(!public.to_string().contains("private"));
+        }
+
+        #[test]
+        fn transfer_totals_never_wrap_or_claim_an_unknown_size(
+            streams in proptest::collection::vec((proptest::num::u64::ANY, proptest::option::of(proptest::num::u64::ANY), proptest::bool::ANY), 0..9)
+        ) {
+            let mut task = crate::tests::paused_task(Default::default());
+            task.transfer_bytes = streams.iter().enumerate().map(|(i, &(downloaded,total,estimated))|
+                TransferBytes { format_id:i.to_string(),downloaded,total,estimated }).collect();
+            let view = task.public();
+            let bytes: u128 = streams.iter().map(|s| u128::from(s.0)).sum();
+            let total: Option<u128> = streams.iter().map(|s| s.1.map(u128::from)).sum();
+            let expected = |v: u128| (!streams.is_empty()).then(|| u64::try_from(v).ok()).flatten();
+            proptest::prop_assert_eq!(view["downloadedBytes"].as_u64(), expected(bytes));
+            proptest::prop_assert_eq!(view["totalBytes"].as_u64(), total.and_then(expected));
+            proptest::prop_assert_eq!(&view["totalBytesEstimated"], &(total.and_then(expected).is_some() && streams.iter().any(|s| s.2)));
+        }
+
+        #[test]
+        fn parsed_timestamps_are_finite_including_large_hour_fields(exponent in 301..=309, minutes in 0..60) {
+            if let Ok(Some(time)) = parse_time(&format!("1e{exponent}:{minutes}:00")) {
+                proptest::prop_assert!(time.is_finite() && time >= 0.0);
+            }
+        }
+    }
     #[test]
     fn completion_time_is_recorded_once_and_old_tasks_remain_unknown() -> Result<()> {
         let mut task = crate::tests::paused_task(Default::default());
@@ -1153,6 +1263,8 @@ mod tests {
         assert!(DownloadOptions::parse(json!({"sectionStart":"10","sectionEnd":"3"})).is_err());
         assert!(DownloadOptions::parse(json!({"embedSubtitles":true})).is_err());
         assert_eq!(parse_rate("1.5MiB"), Some(1572864));
+        assert_eq!(parse_rate("18446744073709551616"), None);
+        assert_eq!(parse_rate("16EiB"), None);
         assert_eq!(
             redact_url("https://a:secret@example.com/watch?token=secret#x"),
             "https://example.com/watch"

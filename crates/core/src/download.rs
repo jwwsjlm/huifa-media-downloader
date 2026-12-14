@@ -1,6 +1,6 @@
 use crate::{
     App, DownloadOptions,
-    model::{Chapter, SourceFile, SourceManifest, Task, TransferBytes, text},
+    model::{Chapter, SourceFile, SourceManifest, Task, TransferBytes, parse_rate, text},
     process::{self, LineCallback},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+mod ranges;
 
 pub(crate) fn clean_interrupted_files(directory: &Path) -> Result<()> {
     for entry in std::fs::read_dir(directory)? {
@@ -266,8 +268,7 @@ pub(crate) async fn collection(
         .context("yt-dlp returned invalid collection metadata")?;
     let all = info["entries"]
         .as_array()
-        .cloned()
-        .unwrap_or_else(|| vec![info.clone()]);
+        .map_or(std::slice::from_ref(&info), Vec::as_slice);
     let entries=all.iter().filter(|e|options.matches(e)).map(|entry|{
         let url=entry.get("webpage_url").or(entry.get("url")).and_then(Value::as_str).unwrap_or("");
         let url=if url.starts_with("http"){url.to_string()}else if text(entry,"ie_key")=="Youtube" {format!("https://www.youtube.com/watch?v={}",text(entry,"id"))}else{String::new()};
@@ -283,11 +284,13 @@ pub(crate) async fn collection(
     Ok(json!({"kind":kind,"id":info["id"],"title":info["title"],"entries":entries}))
 }
 
-fn transient_metadata_error(error: &str) -> bool {
+fn transient_error(error: &str, stream: bool) -> bool {
     let error = error.to_ascii_lowercase();
     if [
+        "http error 401",
         "http error 403",
         "http error 404",
+        "http error 410",
         "sign in",
         "sign-in",
         "fresh cookies",
@@ -295,6 +298,16 @@ fn transient_metadata_error(error: &str) -> bool {
         "not available",
         "private video",
         "requirements unmet",
+        "no space left",
+        "disk full",
+        "disk quota",
+        "permission denied",
+        "access is denied",
+        "read-only file system",
+        "unable to open for writing",
+        "unable to write data",
+        "certificate verify failed",
+        "certificate_verify_failed",
     ]
     .iter()
     .any(|value| error.contains(value))
@@ -323,6 +336,21 @@ fn transient_metadata_error(error: &str) -> bool {
     ]
     .iter()
     .any(|value| error.contains(value))
+        || stream
+            && ([
+                "incompleteread",
+                "bytes read,",
+                "contenttooshorterror",
+                "eof occurred",
+                "unexpected eof",
+                "remotedisconnected",
+                "connection aborted",
+                "connection broken",
+                "broken pipe",
+            ]
+            .iter()
+            .any(|value| error.contains(value))
+                || error.contains("downloaded ") && error.contains(" bytes, expected "))
 }
 
 async fn metadata_process(
@@ -335,13 +363,8 @@ async fn metadata_process(
 ) -> Result<process::ProcessOutput> {
     let deadline = (!wait_for_live).then(|| Instant::now() + Duration::from_secs(120));
     let log = task.map(|task| app.raw_task_log(&task.id)).transpose()?;
-    for attempt in 0..3 {
-        let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        ensure!(
-            !timeout.is_some_and(|timeout| timeout.is_zero()),
-            "Metadata query timed out"
-        );
-        let result = process::run_limited_logged(
+    retry_process(app, task, cancel, deadline, false, |timeout| {
+        process::run_limited_logged(
             executable,
             args,
             cancel,
@@ -349,21 +372,43 @@ async fn metadata_process(
             timeout,
             log.clone(),
         )
-        .await;
-        match result {
+    })
+    .await
+}
+
+async fn retry_process<F: Future<Output = Result<process::ProcessOutput>>>(
+    app: &App,
+    task: Option<&Task>,
+    cancel: &CancellationToken,
+    deadline: Option<Instant>,
+    stream: bool,
+    run: impl Fn(Option<Duration>) -> F,
+) -> Result<process::ProcessOutput> {
+    for attempt in 0..3 {
+        let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        ensure!(
+            !timeout.is_some_and(|timeout| timeout.is_zero()),
+            "Metadata query timed out"
+        );
+        match run(timeout).await {
             Err(error)
                 if attempt < 2
                     && !cancel.is_cancelled()
                     && deadline.is_none_or(|deadline| Instant::now() < deadline)
-                    && transient_metadata_error(&format!("{error:#}")) =>
+                    && transient_error(&format!("{error:#}"), stream) =>
             {
                 let seconds = if attempt == 0 { 1 } else { 3 };
                 if let Some(task) = task {
+                    let (phase, suffix) = if stream {
+                        ("stream download", " using saved partial files")
+                    } else {
+                        ("metadata request", "")
+                    };
                     app.log_task(
                         &task.id,
                         "warning",
                         &format!(
-                            "Temporary metadata request failure; retry {}/2 in {seconds}s",
+                            "Temporary {phase} failure; retry {}/2 in {seconds}s{suffix}",
                             attempt + 1
                         ),
                     )?;
@@ -373,7 +418,10 @@ async fn metadata_process(
                         .map(|deadline| deadline.saturating_duration_since(Instant::now()))
                         .unwrap_or(Duration::MAX),
                 );
-                tokio::select! { _=tokio::time::sleep(delay)=>{}, _=cancel.cancelled()=>bail!("Operation interrupted") }
+                let diagnostic = format!("{error:#}").to_ascii_lowercase();
+                let limited = diagnostic.contains("http error 429")
+                    || diagnostic.contains("too many requests");
+                retry_wait(app, task, cancel, delay, attempt + 1, limited).await?;
             }
             result => return result,
         }
@@ -381,49 +429,46 @@ async fn metadata_process(
     unreachable!()
 }
 
-fn transient_stream_error(error: &str) -> bool {
-    let error = error.to_ascii_lowercase();
-    if [
-        "http error 401",
-        "http error 403",
-        "http error 404",
-        "sign in",
-        "sign-in",
-        "fresh cookies",
-        "private video",
-        "not available",
-        "requirements unmet",
-        "no space left",
-        "disk full",
-        "disk quota",
-        "permission denied",
-        "access is denied",
-        "read-only file system",
-        "unable to open for writing",
-        "unable to write data",
-        "certificate verify failed",
-        "certificate_verify_failed",
-    ]
-    .iter()
-    .any(|value| error.contains(value))
+async fn retry_wait(
+    app: &App,
+    task: Option<&Task>,
+    cancel: &CancellationToken,
+    delay: Duration,
+    attempt: u32,
+    limited: bool,
+) -> Result<()> {
+    let until = tokio::time::Instant::now() + delay;
+    let mut restore = None;
+    if let Some(task) = task
+        && let Some(mut current) = app.db.find_task(&task.id)?
+        && matches!(current.status.as_str(), "probing" | "downloading")
+        && !matches!(
+            current.stage.as_str(),
+            "downloading_pair" | "downloading_live"
+        )
     {
-        return false;
+        let reason = if limited { "limited" } else { "network" };
+        let stage = format!("{}_retry_{attempt}_{reason}", current.status);
+        let previous = std::mem::replace(&mut current.stage, stage.clone());
+        current.speed = None;
+        current.eta = None;
+        app.save_task(&current)?;
+        restore = Some((current.id, stage, previous));
     }
-    transient_metadata_error(&error)
-        || [
-            "incompleteread",
-            "bytes read,",
-            "contenttooshorterror",
-            "eof occurred",
-            "unexpected eof",
-            "remotedisconnected",
-            "connection aborted",
-            "connection broken",
-            "broken pipe",
-        ]
-        .iter()
-        .any(|value| error.contains(value))
-        || error.contains("downloaded ") && error.contains(" bytes, expected ")
+    tokio::select! {
+        biased;
+        _=cancel.cancelled()=>bail!("Operation interrupted"),
+        _=tokio::time::sleep_until(until)=>{},
+    }
+    if let Some((id, stage, previous)) = restore
+        && let Some(mut current) = app.db.find_task(&id)?
+        && current.stage == stage
+        && matches!(current.status.as_str(), "probing" | "downloading")
+    {
+        current.stage = previous;
+        app.save_task(&current)?;
+    }
+    Ok(())
 }
 
 fn rejected_saved_stream(error: &anyhow::Error) -> bool {
@@ -450,8 +495,8 @@ async fn stream_process(
     callback: LineCallback,
 ) -> Result<process::ProcessOutput> {
     let log = app.raw_task_log(&task.id)?;
-    for attempt in 0..3 {
-        let result = process::run_logged(
+    retry_process(app, Some(task), cancel, None, true, |_| {
+        process::run_logged(
             executable,
             args,
             Some(directory),
@@ -459,32 +504,8 @@ async fn stream_process(
             Some(callback.clone()),
             log.clone(),
         )
-        .await;
-        match result {
-            Err(error)
-                if attempt < 2
-                    && !cancel.is_cancelled()
-                    && transient_stream_error(&format!("{error:#}")) =>
-            {
-                let seconds = if attempt == 0 { 1 } else { 3 };
-                app.log_task(
-                    &task.id,
-                    "warning",
-                    &format!(
-                        "Temporary stream download failure; retry {}/2 in {seconds}s using saved partial files",
-                        attempt + 1
-                    ),
-                )?;
-                tokio::select! {
-                    biased;
-                    _=cancel.cancelled()=>bail!("Operation interrupted"),
-                    _=tokio::time::sleep(Duration::from_secs(seconds))=>{},
-                }
-            }
-            result => return result,
-        }
-    }
-    unreachable!()
+    })
+    .await
 }
 
 fn safe_thumbnail(info: &Value) -> Value {
@@ -497,11 +518,41 @@ fn safe_thumbnail(info: &Value) -> Value {
     }
 }
 
-fn all_formats(info: &Value) -> Vec<Value> {
+fn produced_stream(
+    output: process::ProcessOutput,
+    directory: &Path,
+    index: usize,
+    live: bool,
+) -> Result<PathBuf> {
+    if let Some(path) = output
+        .stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("HU_FILE:"))
+        .filter_map(|s| serde_json::from_str::<String>(s).ok())
+        .next_back()
+    {
+        return Ok(path.into());
+    }
+    let stem = format!("source-{index}");
+    let path = if live {
+        [format!("{stem}.ts"), format!("{stem}.ts.part")]
+            .into_iter()
+            .map(|name| directory.join(name))
+            .find(|path| path.is_file())
+    } else {
+        std::fs::read_dir(directory)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.file_stem().is_some_and(|s| s == stem.as_str()))
+    };
+    path.context("yt-dlp did not produce the requested stream")
+}
+
+fn all_formats(info: &Value) -> &[Value] {
+    // A format may own a large fragment manifest. Only clone the chosen streams.
     info["formats"]
         .as_array()
-        .cloned()
-        .unwrap_or_else(|| vec![info.clone()])
+        .map_or_else(|| std::slice::from_ref(info), Vec::as_slice)
 }
 fn has_video(format: &Value) -> bool {
     !matches!(text(format, "vcodec"), "none" | "images")
@@ -623,7 +674,8 @@ fn compare_audio(a: &Value, b: &Value, options: &DownloadOptions) -> Ordering {
 }
 
 pub(crate) fn select_formats(info: &Value, options: &DownloadOptions) -> Result<Vec<Value>> {
-    let selected = select_formats_inner(info, options)?;
+    let formats = all_formats(info);
+    let selected = select_formats_inner(info, formats, options)?;
     if !is_live(info) || selected.len() <= 1 || shared_live_clock(&selected) {
         return Ok(selected);
     }
@@ -632,14 +684,12 @@ pub(crate) fn select_formats(info: &Value, options: &DownloadOptions) -> Result<
         && options.audio_format_ids.is_empty()
         && options.audio_track != "all"
     {
-        let mut combined = info.clone();
-        combined["formats"] = json!(
-            all_formats(info)
-                .into_iter()
-                .filter(|format| has_video(format) && has_audio(format))
-                .collect::<Vec<_>>()
-        );
-        if let Ok(formats) = select_formats_inner(&combined, options)
+        let combined = formats
+            .iter()
+            .filter(|f| has_video(f) && has_audio(f))
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Ok(formats) = select_formats_inner(info, &combined, options)
             && formats.len() == 1
         {
             return Ok(formats);
@@ -667,8 +717,11 @@ fn shared_live_clock(formats: &[Value]) -> bool {
         })
 }
 
-fn select_formats_inner(info: &Value, options: &DownloadOptions) -> Result<Vec<Value>> {
-    let formats = all_formats(info);
+fn select_formats_inner(
+    info: &Value,
+    formats: &[Value],
+    options: &DownloadOptions,
+) -> Result<Vec<Value>> {
     let mut selected = Vec::new();
     let explicit_audio = options.audio_format_ids.is_empty()
         && options.format_id.is_empty()
@@ -706,18 +759,14 @@ fn select_formats_inner(info: &Value, options: &DownloadOptions) -> Result<Vec<V
             ensure!(has_video(&f), "Selected video format has no video");
             selected.push(f);
         } else {
+            let height = options.max_height();
+            let fps = options.video_fps.parse::<f64>().ok();
             let mut videos = formats
                 .iter()
                 .filter(|f| {
                     has_video(f)
-                        && options
-                            .max_height()
-                            .is_none_or(|h| resolution_tier(f) == h as f64)
-                        && options
-                            .video_fps
-                            .parse::<f64>()
-                            .ok()
-                            .is_none_or(|fps| metric(f, "fps").round() == fps)
+                        && height.is_none_or(|h| resolution_tier(f) == h as f64)
+                        && fps.is_none_or(|fps| metric(f, "fps").round() == fps)
                         && (!explicit_audio
                             || !has_audio(f)
                             || audio_matches(f, &options.audio_track))
@@ -782,7 +831,7 @@ fn select_formats_inner(info: &Value, options: &DownloadOptions) -> Result<Vec<V
             .filter(|format| has_audio(format))
             .map(track_key)
             .collect::<std::collections::BTreeSet<_>>();
-        let mut tracks = std::collections::BTreeMap::<String, Value>::new();
+        let mut tracks = std::collections::BTreeMap::<String, &Value>::new();
         for format in formats.iter().filter(|f| has_audio(f)) {
             let language = track_key(format);
             if included.contains(&language) {
@@ -791,10 +840,10 @@ fn select_formats_inner(info: &Value, options: &DownloadOptions) -> Result<Vec<V
             if tracks.get(&language).is_none_or(|previous| {
                 compare_audio(format, previous, options) == Ordering::Greater
             }) {
-                tracks.insert(language, format.clone());
+                tracks.insert(language, format);
             }
         }
-        selected.extend(tracks.into_values());
+        selected.extend(tracks.into_values().cloned());
     } else if selected.is_empty()
         || !selected
             .iter()
@@ -844,15 +893,42 @@ fn select_formats_inner(info: &Value, options: &DownloadOptions) -> Result<Vec<V
     Ok(selected)
 }
 
+fn parallel_tracks(formats: &[Value], options: &DownloadOptions) -> bool {
+    let [video, audio] = formats else {
+        return false;
+    };
+    options.fragment_concurrent > 1
+        && options.rate_limit.is_empty()
+        && options.request_delay == 0.0
+        && has_video(video)
+        && !has_audio(video)
+        && has_audio(audio)
+        && !has_video(audio)
+        && formats.iter().all(|format| {
+            matches!(
+                text(format, "protocol"),
+                "http" | "https" | "http_dash_segments" | "m3u8_native"
+            )
+        })
+}
+
+fn track_budget(options: &DownloadOptions, paired: bool, index: usize) -> u32 {
+    match (paired, index) {
+        (false, _) => options.fragment_concurrent,
+        (true, 0) => options.fragment_concurrent - 1,
+        (true, _) => 1,
+    }
+}
+
 async fn collect_transfers<F, T>(
     transfers: impl IntoIterator<Item = F>,
-    live: bool,
+    parallel: bool,
     cancel: &CancellationToken,
 ) -> Result<Vec<T>>
 where
     F: std::future::Future<Output = Result<T>>,
 {
-    if live {
+    if parallel {
         let failure = Mutex::new(None);
         let transfers = transfers.into_iter().map(|transfer| {
             let failure = &failure;
@@ -888,6 +964,37 @@ pub(crate) fn is_live(info: &Value) -> bool {
 }
 
 pub(crate) const LIVE_TIMESTAMP_ARGS: &str = "-copyts -mpegts_copyts 1 -avoid_negative_ts disabled";
+pub(crate) const NATIVE_TRANSFER_ARGS: [&str; 7] = [
+    "--progress-delta",
+    "0.2",
+    "--abort-on-unavailable-fragments",
+    "--retry-sleep",
+    "http:exp=0.5:4",
+    "--retry-sleep",
+    "fragment:exp=0.5:4",
+];
+
+// The downloader can spend tens of seconds retrying before returning to our
+// retry loop. Publish only its bounded counters, never raw server diagnostics.
+fn native_retry_stage(line: &str) -> Option<String> {
+    let (cause, retry) = line
+        .strip_prefix("[download] Got error: ")?
+        .rsplit_once(" Retrying ")?;
+    let (part, counts) = retry.strip_suffix(")...")?.rsplit_once('(')?;
+    let (attempt, maximum) = counts.split_once('/')?;
+    let (attempt, maximum) = (attempt.parse::<u8>().ok()?, maximum.parse::<u8>().ok()?);
+    if attempt == 0 || attempt > maximum {
+        return None;
+    }
+    let kind = if cause.contains("HTTP Error 429") {
+        "limited"
+    } else if part.starts_with("fragment ") {
+        "fragment"
+    } else {
+        "http"
+    };
+    Some(format!("downloading_tool_{kind}_{attempt}_{maximum}"))
+}
 
 pub(crate) fn chapters(info: &Value) -> Vec<Chapter> {
     info["chapters"]
@@ -948,6 +1055,7 @@ struct TransferProgress {
     last_emitted: Option<Instant>,
 }
 
+#[derive(Default)]
 struct TransferUpdate {
     percent: Option<f64>,
     speed: Option<f64>,
@@ -988,6 +1096,23 @@ impl TransferUpdate {
             ..self
         }
     }
+
+    fn apply_group(self, task: &mut Task, speeds: &mut [Option<f64>], index: usize, live: bool) {
+        self.live(speeds, index).apply(task, index);
+        if !live
+            && let (Some(received), Some(total)) = task.transfer_totals()
+            && total > 0
+        {
+            let percent = (received as f64 * 100.0 / total as f64).min(100.0);
+            task.stage_progress = Some(percent);
+            task.stage_indeterminate = false;
+            task.progress = percent.min(99.0);
+            task.eta = task
+                .speed
+                .filter(|n| *n > 0.0)
+                .map(|speed| total.saturating_sub(received) as f64 / speed);
+        }
+    }
 }
 
 fn byte_count(value: &Value) -> Option<u64> {
@@ -1008,11 +1133,18 @@ impl TransferProgress {
     fn update(&mut self, line: &str, now: Instant) -> Option<TransferUpdate> {
         let payload = line.strip_prefix("HU_PROGRESS:")?;
         let progress = serde_json::from_str::<Value>(payload).ok()?;
-        let finished = text(&progress, "status") == "finished";
-        if !finished && text(&progress, "status") != "downloading" {
+        let status = text(&progress, "status");
+        let finished = status == "finished";
+        let checkpoint = status == "checkpoint";
+        if !finished && !checkpoint && status != "downloading" {
             return None;
         }
         let downloaded_bytes = byte_count(&progress["downloaded_bytes"])?;
+        // A cancellation discards partial in-memory blocks. Its final reading
+        // must replace the live one even inside the 200 ms coalescing window.
+        if checkpoint {
+            *self = Self::default();
+        }
         let downloaded = downloaded_bytes as f64;
         if self.samples.back().is_some_and(|(time, bytes)| {
             now.saturating_duration_since(*time) >= Duration::from_secs(5) || downloaded < *bytes
@@ -1044,7 +1176,7 @@ impl TransferProgress {
                 .filter(|speed| *speed > 0.0)
                 .map(|speed| ((total - downloaded) / speed).max(0.0))
         });
-        if finished {
+        if finished || checkpoint {
             self.samples.clear();
             self.last_received = None;
         } else if self
@@ -1053,7 +1185,7 @@ impl TransferProgress {
         {
             return None;
         }
-        self.last_emitted = Some(now);
+        self.last_emitted = (!checkpoint).then_some(now);
         Some(TransferUpdate {
             percent: total.map(|v| (downloaded / v * 100.0).clamp(0.0, 100.0)),
             speed,
@@ -1243,6 +1375,8 @@ pub(crate) async fn transfer(
     app.save_task(&task)?;
     let live = is_live(&info);
     let shared_live = live && formats.len() > 1;
+    let paired = !live && parallel_tracks(&formats, &task.options);
+    let grouped = live || paired;
     let directory = app
         .config
         .data_dir
@@ -1269,6 +1403,10 @@ pub(crate) async fn transfer(
     }
     let cookie_text = app.task_cookies(&task)?;
     let cookies = Cookies::new(app, cookie_text.as_deref())?;
+    // Each yt-dlp process can save its jar on exit. A concurrent track needs its own copy.
+    let other_cookies = (grouped && formats.len() > 1 && cookie_text.is_some())
+        .then(|| Cookies::new(app, cookie_text.as_deref()))
+        .transpose()?;
     // Re-extracting can change CDN URLs behind the selected format and source identity.
     let info_file = (!live)
         .then(|| resolved_info_file(app, &info))
@@ -1281,8 +1419,13 @@ pub(crate) async fn transfer(
     let capture_cancel = cancel.child_token();
     let cancel = &capture_cancel;
     let speeds = Arc::new(Mutex::new(vec![None; formats.len()]));
-    if live {
-        app.set_stage(&task.id, "downloading", "downloading_live", None)?;
+    let group_stage = if live {
+        "downloading_live"
+    } else {
+        "downloading_pair"
+    };
+    if grouped {
+        app.set_stage(&task.id, "downloading", group_stage, None)?;
     }
     let transfers = formats
         .iter()
@@ -1290,117 +1433,152 @@ pub(crate) async fn transfer(
         .map(|(index, format)| {
             let task = &task;
             let directory = &directory;
-            let cookies = &cookies;
+            let cookies = if index == 0 { &cookies } else { other_cookies.as_ref().unwrap_or(&cookies) };
             let info_file = &info_file;
+            let info = &info;
             let runtime_options = &runtime_options;
             let speeds = speeds.clone();
             let finish_capture = &finish_capture;
             async move {
                 let kind = if has_video(format) { "video" } else { "audio" };
-                let stage = if live {
-                    "downloading_live".into()
+                let stage = if grouped {
+                    group_stage.into()
                 } else {
                     format!("downloading_{kind}_{}", index + 1)
                 };
-                if !live {
+                if !grouped {
                     app.set_stage(&task.id, "downloading", &stage, None)?;
                 }
                 let output_template = directory.join(if live { format!("source-{index}.ts") } else { format!("source-{index}.%(ext)s") });
-                let mut args = base_args(app, runtime_options, cookies, Some(task)).await?;
-                args.extend([
-                    "--no-playlist".into(),
-                    "--no-simulate".into(),
-                    "--no-progress".into(),
-                    "--newline".into(),
-                    "--progress".into(),
-                    "--progress-template".into(),
-                    "download:HU_PROGRESS:%(progress)j".into(),
-                    "--print".into(),
-                    "after_move:HU_FILE:%(filepath)j".into(),
-                    "--fixup".into(),
-                    "never".into(),
-                    "--no-write-info-json".into(),
-                    "--no-write-thumbnail".into(),
-                    "--no-mtime".into(),
-                    "--concurrent-fragments".into(),
-                    task.options.fragment_concurrent.to_string(),
-                    "--format".into(),
-                    text(format, "format_id").into(),
-                    "--output".into(),
-                    output_template.to_string_lossy().into(),
-                ]);
+                let lanes = track_budget(&task.options, paired, index);
                 let native = !live && !matches!(text(format, "protocol"), "rtmp" | "rtsp" | "m3u8");
-                if !native {
-                    args.extend([
-                        "--downloader".into(),
-                        "ffmpeg".into(),
-                        "--ffmpeg-location".into(),
-                        app.task_tool(task, "ffmpeg")
-                            .await?
-                            .to_string_lossy()
-                            .into(),
-                    ]);
-                    if task.options.live_from_start {
-                        args.push("--live-from-start".into());
-                    }
-                    if live {
-                        let timing = if shared_live { LIVE_TIMESTAMP_ARGS } else { "" };
-                        args.extend(["--downloader-args".into(), format!("ffmpeg_o:-f mpegts {timing}")]);
-                    }
-                } else {
-                    args.extend([
-                        "--downloader".into(),
-                        "native".into(),
-                        "--hls-prefer-native".into(),
-                        "--continue".into(),
-                        "--part".into(),
-                    ]);
-                }
-                if !task.options.rate_limit.is_empty() {
-                    args.extend(["--limit-rate".into(), task.options.rate_limit.clone()]);
-                }
-                if let Some(file) = info_file {
-                    args.extend(["--load-info-json".into(), file.path().to_string_lossy().into()]);
-                } else {
-                    args.extend(["--".into(), task.url.clone()]);
-                }
                 let app_progress = app.clone();
                 let task_id = task.id.clone();
                 let progress_state = Arc::new(Mutex::new(TransferProgress::default()));
                 let callback_state = progress_state.clone();
                 let callback_stage = stage.clone();
                 let callback_speeds = speeds.clone();
-                let callback: LineCallback = Arc::new(move |_, line| {
+                let callback: LineCallback = Arc::new(move |stderr, line| {
                     if !line.starts_with("HU_PROGRESS:") {
+                        if stderr && !grouped && let Some(wait) = native_retry_stage(line) {
+                            let mut state = callback_state.lock().unwrap();
+                            if let Ok(mut task) = app_progress.db.task(&task_id)
+                                && task.status == "downloading"
+                                && task.stage != wait
+                                && (task.stage == callback_stage || task.stage.starts_with("downloading_tool_"))
+                            {
+                                *state = TransferProgress::default();
+                                task.stage = wait;
+                                task.speed = None;
+                                task.eta = None;
+                                let _ = app_progress.save_task(&task);
+                            }
+                        }
                         return;
                     }
                     let mut state = callback_state.lock().unwrap();
                     let mut speeds = callback_speeds.lock().unwrap();
-                    if let Some(mut update) = state.update(line, Instant::now())
+                    if let Some(update) = state.update(line, Instant::now())
                         && let Ok(mut task) = app_progress.db.task(&task_id)
                         && task.status == "downloading"
-                        && task.stage == callback_stage
+                        && (task.stage == callback_stage || !grouped && (matches!(task.stage.as_str(), "downloading_ranges" | "downloading_whole") || task.stage.starts_with("downloading_tool_")))
                     {
-                        if live {
-                            update = update.live(&mut speeds, index);
+                        if grouped {
+                            update.apply_group(&mut task, &mut speeds, index, live);
+                        } else {
+                            if task.stage.starts_with("downloading_tool_") {
+                                task.stage.clone_from(&callback_stage);
+                            }
+                            update.apply(&mut task, index);
                         }
-                        update.apply(&mut task, index);
                         let _ = app_progress.save_task(&task);
                     }
                 });
-                let executable = app.task_tool(task, "yt-dlp").await?;
                 let process = async {
-                    if let Some(finish) = &finish_capture {
+                    if native && task.options.rate_limit.is_empty() && runtime_options.proxy.is_empty()
+                        && cookies.file.is_none() && task.options.request_delay == 0.0 {
+                        let direct = ranges::Direct {app, task, directory, index, lanes, cancel, progress: &callback};
+                        if let Some(path) = direct.download(info, format).await? {
+                            return Ok(path);
+                        }
+                    }
+                    ensure!(!cancel.is_cancelled(), "Operation interrupted");
+                    // Preparing the command verifies the frozen JavaScript runtime.
+                    // A successful direct HTTP transfer never launches that runtime.
+                    let mut args = base_args(app, runtime_options, cookies, Some(task)).await?;
+                    args.extend([
+                        "--no-playlist".into(),
+                        "--no-simulate".into(),
+                        "--newline".into(),
+                        "--progress".into(),
+                        "--progress-template".into(),
+                        "download:HU_PROGRESS:%(progress)j".into(),
+                        "--print".into(),
+                        "after_move:HU_FILE:%(filepath)j".into(),
+                        "--fixup".into(),
+                        "never".into(),
+                        "--no-write-info-json".into(),
+                        "--no-write-thumbnail".into(),
+                        "--no-mtime".into(),
+                        "--concurrent-fragments".into(),
+                        lanes.to_string(),
+                        "--format".into(),
+                        text(format, "format_id").into(),
+                        "--output".into(),
+                        output_template.to_string_lossy().into(),
+                    ]);
+                    if !native {
+                        args.extend([
+                            "--downloader".into(),
+                            "ffmpeg".into(),
+                            "--ffmpeg-location".into(),
+                            app.task_tool(task, "ffmpeg")
+                                .await?
+                                .to_string_lossy()
+                                .into(),
+                        ]);
+                        if task.options.live_from_start {
+                            args.push("--live-from-start".into());
+                        }
+                        if live {
+                            let timing = if shared_live { LIVE_TIMESTAMP_ARGS } else { "" };
+                            args.extend(["--downloader-args".into(), format!("ffmpeg_o:-f mpegts {timing}")]);
+                        }
+                    } else {
+                        args.extend([
+                            "--downloader".into(),
+                            "native".into(),
+                            "--hls-prefer-native".into(),
+                            "--continue".into(),
+                            "--part".into(),
+                        ]);
+                        args.extend(NATIVE_TRANSFER_ARGS.map(String::from));
+                    }
+                    if !task.options.rate_limit.is_empty() {
+                        let bytes = parse_rate(&task.options.rate_limit).context("Invalid rate limit")?;
+                        args.extend(["--limit-rate".into(), bytes.to_string()]);
+                    }
+                    if let Some(file) = info_file {
+                        args.extend(["--load-info-json".into(), file.path().to_string_lossy().into()]);
+                    } else {
+                        args.extend(["--".into(), task.url.clone()]);
+                    }
+                    let executable = app.task_tool(task, "yt-dlp").await?;
+                    let result = if let Some(finish) = &finish_capture {
                         process::run_capture(&executable, &args, directory, cancel, finish, Some(callback), app.raw_task_log(&task.id)?).await
                     } else if native {
                         stream_process(app, task, &executable, &args, directory, cancel, callback).await
                     } else {
                         process::run_logged(&executable, &args, Some(directory), cancel, Some(callback), app.raw_task_log(&task.id)?).await
-                    }
+                    };
+                    let output = result.with_context(|| format!(
+                        "Failed to download {kind} stream (format {}) with yt-dlp", text(format, "format_id")
+                    ))?;
+                    produced_stream(output, directory, index, live)
                 };
                 tokio::pin!(process);
                 let mut stale_timer = tokio::time::interval(Duration::from_secs(1));
-                let output = loop {
+                let path = loop {
                     tokio::select! {
                         output = &mut process => break output,
                         _ = stale_timer.tick() => {
@@ -1408,12 +1586,10 @@ pub(crate) async fn transfer(
                             let mut speeds = speeds.lock().unwrap();
                             if state.expire(Instant::now())
                                 && let Ok(mut current) = app.db.task(&task.id)
-                                && current.status == "downloading" && current.stage == stage
+                                && current.status == "downloading" && (current.stage == stage || !grouped && matches!(current.stage.as_str(), "downloading_ranges" | "downloading_whole"))
                             {
-                                if live {
-                                    TransferUpdate { percent: None, speed: None, eta: None, downloaded: None, total: None, estimated: false }
-                                        .live(&mut speeds, index)
-                                        .apply(&mut current, index);
+                                if grouped {
+                                    TransferUpdate::default().apply_group(&mut current, &mut speeds, index, live);
                                 } else {
                                     current.speed = None;
                                     current.eta = None;
@@ -1422,49 +1598,25 @@ pub(crate) async fn transfer(
                             }
                         }
                     }
-                }
-                .with_context(|| {
-                    format!(
-                        "Failed to download {kind} stream (format {}) with yt-dlp",
-                        text(format, "format_id")
-                    )
-                })?;
+                }?;
                 ensure!(!cancel.is_cancelled(), "Operation interrupted");
-                let path = output
-                    .stdout
-                    .lines()
-                    .filter_map(|s| s.strip_prefix("HU_FILE:"))
-                    .filter_map(|s| serde_json::from_str::<String>(s).ok())
-                    .map(PathBuf::from)
-                    .next_back()
-                    .or_else(|| {
-                        if live {
-                            return [format!("source-{index}.ts"), format!("source-{index}.ts.part")].into_iter().map(|name| directory.join(name)).find(|path| path.is_file());
-                        }
-                        std::fs::read_dir(directory)
-                            .ok()?
-                            .filter_map(Result::ok)
-                            .map(|e| e.path())
-                            .find(|p| {
-                                p.file_stem()
-                                    .is_some_and(|s| s == format!("source-{index}").as_str())
-                            })
-                    })
-                    .context("yt-dlp did not produce the requested stream")?;
                 let canonical = path.canonicalize()?;
                 ensure!(
                     canonical.starts_with(directory.canonicalize()?),
                     "yt-dlp returned an unowned stream path"
                 );
-                let (hash, size) = hash_file(&canonical)?;
+                let (hash, size) = crate::compression::hash_path(&canonical, cancel).await?;
                 ensure!(size > 0, "Downloaded stream is empty");
                 {
-                    let _guard = speeds.lock().unwrap();
+                    let mut speeds = speeds.lock().unwrap();
                     let mut current = app.db.task(&task.id)?;
                     let bytes = &mut current.transfer_bytes[index];
                     bytes.downloaded = size;
                     bytes.total = Some(size);
                     bytes.estimated = false;
+                    if grouped {
+                        TransferUpdate::default().apply_group(&mut current, &mut speeds, index, live);
+                    }
                     app.save_task(&current)?;
                 }
                 Ok(SourceFile {
@@ -1478,7 +1630,7 @@ pub(crate) async fn transfer(
             }
         })
         .collect::<Vec<_>>();
-    let files = collect_transfers(transfers, live, cancel).await?;
+    let files = collect_transfers(transfers, grouped, cancel).await?;
     task = app.db.task(&task.id)?;
     ensure!(!cancel.is_cancelled(), "Operation interrupted");
     let checkpoint = DownloadCheckpoint {
@@ -2071,6 +2223,30 @@ impl App {
         Ok(Some(checkpoint))
     }
 
+    async fn prepare_preview(
+        &self,
+        task: Task,
+        info: Value,
+        cancel: &CancellationToken,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let Ok(Some(path)) = crate::thumbnail::cache_preview(self, &task, &info, cancel).await
+        else {
+            return;
+        };
+        // Progress callbacks may run on a different worker. Read, update just
+        // this field and publish in the same order as those callbacks.
+        let mut history = self.event_history.lock().unwrap();
+        if !cancel.is_cancelled()
+            && let Ok(mut latest) = self.db.task(&task.id)
+        {
+            latest.thumbnail = Some(path);
+            if let Ok(saved) = self.db.save_runner_update(&latest) {
+                let _ = self.events.send(history.push("task.upsert", saved));
+            }
+        }
+    }
+
     pub(crate) async fn run_task(
         self: &Arc<Self>,
         id: &str,
@@ -2080,8 +2256,9 @@ impl App {
         if task.manifest.is_none() {
             for attempt in 0..2 {
                 let mut live_info = None;
+                let mut preview = None;
                 if !checkpoint_path(self, id).try_exists()? {
-                    let _metadata = self
+                    let metadata = self
                         .task_permit(id, "metadata", &self.metadata, cancel)
                         .await?;
                     self.set_stage(id, "probing", "probing", None)?;
@@ -2102,13 +2279,19 @@ impl App {
                     task.live = task.kind != "assets" && is_live(&info);
                     crate::workflow::plan(&mut task);
                     self.save_task(&task)?;
-                    let preview = crate::thumbnail::cache_preview(self, &task, &info, cancel).await;
-                    ensure!(!cancel.is_cancelled(), "Operation interrupted");
-                    if let Ok(Some(path)) = preview {
-                        task = self.db.task(id)?;
-                        task.thumbnail = Some(path);
-                        self.save_task(&task)?;
+                    // Give a quick preview a head start. A slow image can continue
+                    // while the media queues or downloads, still using the same
+                    // bounded metadata permit and without retaining the format list.
+                    let thumb = json!({"thumbnail":info["thumbnail"], "thumbnails":info["thumbnails"], "http_headers":info["http_headers"]});
+                    let mut request =
+                        Box::pin(self.prepare_preview(task.clone(), thumb, cancel, metadata));
+                    if tokio::time::timeout(Duration::from_millis(400), &mut request)
+                        .await
+                        .is_err()
+                    {
+                        preview = Some(request);
                     }
+                    ensure!(!cancel.is_cancelled(), "Operation interrupted");
                     if is_live(&info) {
                         live_info = Some(info);
                     } else {
@@ -2128,25 +2311,34 @@ impl App {
                 } else {
                     ("network", &self.network)
                 };
-                let _permit = self.task_permit(id, slot, semaphore, cancel).await?;
-                task = self.db.task(id)?;
-                let result = if let Some(info) = live_info {
-                    transfer(self, task.clone(), info, cancel).await
-                } else {
-                    let checkpoint = self
-                        .load_download_checkpoint(&task, cancel)
-                        .await?
-                        .context("Saved download metadata is missing")?;
-                    if checkpoint.transfer_pending {
-                        self.log_task(
-                            id,
-                            "info",
-                            "Downloading using saved stream URLs and any existing partial files",
-                        )?;
-                        transfer(self, task.clone(), checkpoint.info, cancel).await
+                let download = async {
+                    let permit = self.task_permit(id, slot, semaphore, cancel).await?;
+                    let task = self.db.task(id)?;
+                    let result = if let Some(info) = live_info {
+                        transfer(self, task, info, cancel).await
                     } else {
-                        complete_assets(self, task.clone(), checkpoint, cancel).await
+                        let checkpoint = self
+                            .load_download_checkpoint(&task, cancel)
+                            .await?
+                            .context("Saved download metadata is missing")?;
+                        if checkpoint.transfer_pending {
+                            self.log_task(id,"info","Downloading using saved stream URLs and any existing partial files")?;
+                            transfer(self, task, checkpoint.info, cancel).await
+                        } else {
+                            complete_assets(self, task, checkpoint, cancel).await
+                        }
+                    };
+                    Ok::<_, anyhow::Error>((permit, result))
+                };
+                tokio::pin!(download);
+                let (transfer_slot, result) = if let Some(preview) = preview {
+                    tokio::select! {
+                        biased;
+                        _=preview=>download.await?,
+                        result=&mut download=>result?,
                     }
+                } else {
+                    download.await?
                 };
                 let manifest = match result {
                     Err(error)
@@ -2161,8 +2353,7 @@ impl App {
                     }
                     result => result?,
                 };
-                drop(_permit);
-                self.freeze_sources(id, manifest)?;
+                self.freeze_sources(id, manifest, transfer_slot)?;
                 break;
             }
         }
@@ -2177,7 +2368,14 @@ impl App {
         self.save_task(&task)?;
         crate::processing::process_task(self, id, cancel).await
     }
-    fn freeze_sources(&self, id: &str, manifest: SourceManifest) -> Result<()> {
+    fn freeze_sources(
+        &self,
+        id: &str,
+        manifest: SourceManifest,
+        transfer_slot: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<()> {
+        // The next transfer may start even while publication of our state is blocked.
+        drop(transfer_slot);
         let mut task = self.db.task(id)?;
         let file = self
             .config
@@ -2204,6 +2402,181 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn transfer_permit_is_free_before_processing_state_can_be_published() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
+        let mut events = app.subscribe();
+        for slots in [&app.network, &app.capture] {
+            let capacity = slots.available_permits();
+            for occupied in 0..capacity {
+                let _others = slots.try_acquire_many(occupied as u32)?;
+                let mut task = crate::tests::paused_task(Default::default());
+                task.stage("downloading", "downloading", None);
+                app.db.insert_task(&task)?;
+                let directory = app.config.data_dir.join("tasks").join(&task.id);
+                std::fs::create_dir_all(&directory)?;
+                let manifest = SourceManifest {
+                    version: 1,
+                    directory,
+                    files: vec![],
+                    metadata: json!({}),
+                    duration: None,
+                    chapters: vec![],
+                    sponsor_segments: vec![],
+                    output_extension: "mp4".into(),
+                };
+                let transfer = slots.clone().try_acquire_owned()?;
+                std::thread::scope(|scope| -> Result<()> {
+                    let block_writes = app.event_history.lock().unwrap();
+                    let worker = scope.spawn(|| app.freeze_sources(&task.id, manifest, transfer));
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while slots.available_permits() != capacity - occupied {
+                        ensure!(
+                            Instant::now() < deadline,
+                            "Transfer slot held while saving the task"
+                        );
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(app.db.task(&task.id)?.status, "downloading");
+                    drop(block_writes);
+                    worker.join().unwrap()
+                })?;
+                let event = events.try_recv()?;
+                assert_eq!(event.data["id"], task.id);
+                assert_eq!(event.data["status"], "waiting_processing");
+                assert_eq!(slots.available_permits(), capacity - occupied);
+            }
+        }
+        app.shutdown().await
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn pause_always_reports_the_verified_bytes_even_during_progress_throttling(
+            committed in 0u64..8192,
+            inflight in 1u64..2048,
+            elapsed_ms in 0u64..200,
+        ) {
+            let mut state = TransferProgress::default();
+            let now = Instant::now();
+            let hook = |status: &str, downloaded: u64| {
+                format!("HU_PROGRESS:{}",json!({"status":status,"downloaded_bytes":downloaded,"total_bytes":10240}))
+            };
+            let _ = state.update(&hook("downloading", committed + inflight), now).unwrap();
+            let verified = state.update(&hook("checkpoint", committed), now + Duration::from_millis(elapsed_ms));
+            proptest::prop_assert!(verified.is_some());
+            let verified = verified.unwrap();
+            proptest::prop_assert_eq!(verified.downloaded, Some(committed));
+            proptest::prop_assert_eq!(verified.total, Some(10240));
+            proptest::prop_assert!(verified.speed.is_none() && verified.eta.is_none());
+            proptest::prop_assert!(verified.percent.unwrap() < 100.0);
+        }
+
+        #[test]
+        fn retry_notices_only_expose_bounded_attempt_counts(attempt in 0u16..500, limit in 0u16..500, code in 400u16..600) {
+            let message = format!("[download] Got error: HTTP Error {code}: diagnostic. Retrying fragment 2 ({attempt}/{limit})...");
+            let stage = native_retry_stage(&message);
+            let kind = if code == 429 {"limited"} else {"fragment"};
+            let expected = (attempt > 0 && attempt <= limit && limit <= u8::MAX as u16)
+                .then(||format!("downloading_tool_{kind}_{attempt}_{limit}"));
+            proptest::prop_assert_eq!(stage, expected);
+            proptest::prop_assert_eq!(native_retry_stage(&format!("[debug] {message}")), None);
+        }
+
+        #[test]
+        fn manual_stream_order_keeps_the_resolved_cdn_and_invalidates_changed_partials(
+            hosts in proptest::collection::vec(0u8..8, 2..12),
+            reverse in proptest::bool::ANY,
+            change in 0usize..12,
+        ) {
+            let mut formats: Vec<Value> = hosts.iter().enumerate().map(|(i, host)| json!({
+                "format_id":i.to_string(), "url":format!("https://cdn{host}.example.test/file-{i}"),
+                "vcodec":if i == 0 { "h264" } else { "none" },
+                "acodec":if i == 0 { "none" } else { "aac" },
+                "fragments":[{"path":format!("/{i}/part")}]
+            })).collect();
+            let expected = formats.clone();
+            if reverse { formats.reverse(); }
+            let info = json!({"formats":formats,"id":"clip"});
+            let audio = (1..hosts.len()).map(|i| i.to_string()).collect::<Vec<_>>();
+            let options = DownloadOptions { video_format_id: "0".into(), audio_format_ids: audio, ..Default::default() };
+            let selected = select_formats(&info, &options).unwrap();
+            proptest::prop_assert_eq!(&selected, &expected);
+            let original = transfer_identity(&info, &selected).unwrap();
+            let mut changed = selected;
+            changed[change % hosts.len()]["url"] = json!("https://cdn9.example.test/new");
+            proptest::prop_assert_ne!(original, transfer_identity(&info, &changed).unwrap());
+        }
+
+        #[test]
+        fn resume_and_idle_intervals_rebase_measured_rates(
+            samples in proptest::collection::vec((0u32..10_000_000, 1u64..8), 2..40)
+        ) {
+            let mut progress = TransferProgress::default();
+            let mut now = Instant::now();
+            let mut previous = None;
+            for (n, delta) in samples {
+                now += Duration::from_secs(delta);
+                let line = format!("HU_PROGRESS:{}", json!({"status":"downloading","downloaded_bytes":n,"total_bytes":10_000_000}));
+                let update = progress.update(&line, now).unwrap();
+                let reset = previous.is_none_or(|p| n < p) || delta >= 5;
+                proptest::prop_assert_eq!(update.speed.is_none(), reset);
+                proptest::prop_assert!(update.speed.is_none_or(|s| s.is_finite() && s >= 0.0));
+                proptest::prop_assert_eq!(update.eta.is_some(), update.speed.is_some_and(|s| s > 0.0));
+                proptest::prop_assert!(update.eta.is_none_or(|eta| eta.is_finite() && eta >= 0.0));
+                previous = Some(n);
+            }
+            proptest::prop_assert!(!progress.expire(now + Duration::from_millis(4999)));
+            proptest::prop_assert!(progress.expire(now + Duration::from_secs(5)));
+            proptest::prop_assert!(!progress.expire(now + Duration::from_secs(6)));
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU comparison of identical stream selection with and without inventory cloning"]
+    fn format_inventory_benchmark() -> Result<()> {
+        let fragments: Vec<Value> = (0..180)
+            .map(|i| json!({"path":format!("segments/{i}.m4s"),"duration":5}))
+            .collect();
+        let formats: Vec<Value> = (0..96)
+            .map(|i| {
+                json!({
+                    "format_id":i.to_string(), "height":360+i*10,"width":1920,"fps":30,
+                    "vcodec":"avc1","acodec":"aac","fragments":fragments
+                })
+            })
+            .collect();
+        let info = json!({"id":"film","formats":formats});
+        let options = DownloadOptions::default();
+        let expected = select_formats(&info, &options)?;
+        let mut samples = [Vec::new(), Vec::new()];
+        for i in 0..12 {
+            for mode in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                let result = if mode == 0 {
+                    let owned = all_formats(&info).to_vec();
+                    select_formats_inner(&info, &owned, &options)?
+                } else {
+                    select_formats(&info, &options)?
+                };
+                let elapsed = start.elapsed();
+                assert_eq!(result, expected);
+                if i > 0 {
+                    samples[mode].push(elapsed);
+                }
+            }
+        }
+        for times in &mut samples {
+            times.sort();
+        }
+        println!(
+            "96 formats × 180 fragments, 11 samples, median owned={:?}, borrowed={:?}",
+            samples[0][5], samples[1][5]
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn collection_waiting_for_tool_update_remains_cancellable_and_releases_metadata()
@@ -2276,8 +2649,81 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn only_split_vod_with_a_shared_budget_can_overlap() {
+        let mut options = DownloadOptions::default();
+        let formats = [
+            json!({"vcodec":"h264","acodec":"none","protocol":"https"}),
+            json!({"vcodec":"none","acodec":"aac","protocol":"https"}),
+        ];
+        for budget in 1..=8 {
+            options.fragment_concurrent = budget;
+            for rate in ["", "5M"] {
+                for delay in [0.0, 0.1] {
+                    options.rate_limit = rate.into();
+                    options.request_delay = delay;
+                    let expected = budget > 1 && rate.is_empty() && delay == 0.0;
+                    let pair = parallel_tracks(&formats, &options);
+                    assert_eq!(pair, expected);
+                    if pair {
+                        let lanes = [0, 1].map(|i| track_budget(&options, true, i));
+                        assert!(lanes.iter().all(|&n| n > 0));
+                        assert_eq!(lanes.iter().sum::<u32>(), budget);
+                    }
+                    assert_eq!(track_budget(&options, false, 0), budget);
+                    assert!(!parallel_tracks(&formats[..1], &options));
+                    assert!(!parallel_tracks(
+                        &[formats[1].clone(), formats[0].clone()],
+                        &options
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simultaneous_tracks_combine_bytes_without_averaging_percentages() {
+        let mut task = crate::tests::paused_task(Default::default());
+        task.transfer_bytes = [900, 100]
+            .into_iter()
+            .map(|total| TransferBytes {
+                format_id: total.to_string(),
+                downloaded: 0,
+                total: Some(total),
+                estimated: false,
+            })
+            .collect();
+        let mut speeds = [None, None];
+        let sample = |downloaded, speed| TransferUpdate {
+            percent: None,
+            speed,
+            eta: None,
+            downloaded: Some(downloaded),
+            total: None,
+            estimated: false,
+        };
+        for audio_first in [false, true] {
+            for index in if audio_first { [1, 0] } else { [0, 1] } {
+                let update = if index == 0 {
+                    sample(450, Some(80.0))
+                } else {
+                    sample(100, Some(20.0))
+                };
+                update.apply_group(&mut task, &mut speeds, index, false);
+            }
+            assert_eq!(task.stage_progress, Some(55.0));
+            assert_eq!(task.speed, Some(100.0));
+            assert_eq!(task.eta, Some(4.5));
+            sample(100, None).apply_group(&mut task, &mut speeds, 1, false);
+            assert_eq!(task.speed, Some(80.0));
+        }
+        task.transfer_bytes[1].total = None;
+        sample(450, Some(80.0)).apply_group(&mut task, &mut speeds, 0, false);
+        assert!(task.stage_indeterminate && task.eta.is_none());
+    }
+
     #[tokio::test]
-    async fn live_transfers_start_together_and_preserve_manifest_order() -> Result<()> {
+    async fn parallel_transfers_start_together_and_preserve_manifest_order() -> Result<()> {
         let cancel = CancellationToken::new();
         let ready = Arc::new(tokio::sync::Barrier::new(2));
         let transfers = (0..2).map(|index| {
@@ -3066,6 +3512,37 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn permanent_failures_dominate_transient_diagnostics_in_either_order() {
+        for permanent in [
+            "HTTP Error 401",
+            "HTTP Error 403",
+            "HTTP Error 404",
+            "HTTP Error 410",
+            "Private video",
+            "Unsupported URL",
+            "Sign in",
+            "Requested format is not available",
+            "Fresh cookies",
+            "Requirements unmet",
+        ] {
+            for temporary in [
+                "Connection reset",
+                "HTTP Error 503",
+                "Timed out",
+                "Broken pipe",
+            ] {
+                for message in [
+                    format!("{permanent}: {temporary}"),
+                    format!("{temporary}\nERROR: {permanent}").to_uppercase(),
+                ] {
+                    assert!(!transient_error(&message, false), "{message}");
+                    assert!(!transient_error(&message, true), "{message}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn metadata_retries_only_temporary_failures() {
         for message in [
             "HTTP Error 429: Too Many Requests",
@@ -3078,12 +3555,12 @@ mod tests {
             "Connection reset by peer",
             "getaddrinfo failed",
         ] {
-            assert!(transient_metadata_error(message), "{message}");
+            assert!(transient_error(message, false), "{message}");
             let diagnostic = process::redact(&format!(
                 "yt-dlp exited with code 1: [debug] Command-line config: ['--socket-timeout', '30']\nERROR: {message}"
             ));
-            assert!(transient_metadata_error(&diagnostic), "{diagnostic}");
-            assert!(transient_stream_error(&diagnostic), "{diagnostic}");
+            assert!(transient_error(&diagnostic, false), "{diagnostic}");
+            assert!(transient_error(&diagnostic, true), "{diagnostic}");
         }
         for message in [
             "HTTP Error 403: Forbidden",
@@ -3093,7 +3570,7 @@ mod tests {
             "Private video. Sign in",
             "Unsupported URL",
         ] {
-            assert!(!transient_metadata_error(message), "{message}");
+            assert!(!transient_error(message, false), "{message}");
         }
     }
     #[test]
@@ -3106,8 +3583,8 @@ mod tests {
             let diagnostic = process::redact(&format!(
                 "yt-dlp exited with code 1: [debug] Command-line config: ['--socket-timeout', '30']\nERROR: [youtube] video-id: {message}"
             ));
-            assert!(!transient_metadata_error(&diagnostic), "{diagnostic}");
-            assert!(!transient_stream_error(&diagnostic), "{diagnostic}");
+            assert!(!transient_error(&diagnostic, false), "{diagnostic}");
+            assert!(!transient_error(&diagnostic, true), "{diagnostic}");
         }
     }
     #[test]
@@ -3121,7 +3598,7 @@ mod tests {
             "HTTP Error 503: Service Unavailable",
             "Downloaded 120 bytes, expected 1000 bytes",
         ] {
-            assert!(transient_stream_error(message), "{message}");
+            assert!(transient_error(message, true), "{message}");
         }
         for message in [
             "HTTP Error 401: Unauthorized",
@@ -3135,44 +3612,75 @@ mod tests {
             "SSL: CERTIFICATE_VERIFY_FAILED",
             "Cannot start yt-dlp",
         ] {
-            assert!(!transient_stream_error(message), "{message}");
+            assert!(!transient_error(message, true), "{message}");
         }
     }
+    fn retry_fixture(root: &Path, powershell: &str, shell: &str) -> Result<(PathBuf, Vec<String>)> {
+        let (exe, flags, filename, body) = if cfg!(windows) {
+            (
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ][..],
+                "retry.ps1",
+                powershell,
+            )
+        } else {
+            ("/bin/sh", &[][..], "retry.sh", shell)
+        };
+        let script = root.join(filename);
+        std::fs::write(&script, body)?;
+        let mut args: Vec<_> = flags.iter().map(|flag| flag.to_string()).collect();
+        args.push(script.to_string_lossy().into());
+        Ok((exe.into(), args))
+    }
+
+    async fn failed_attempt(
+        app: &App,
+        task: &Task,
+        cancel: &CancellationToken,
+        cancel_backoff: bool,
+        result: impl Future<Output = Result<process::ProcessOutput>>,
+    ) -> Result<String> {
+        tokio::pin!(result);
+        if cancel_backoff {
+            tokio::select! {
+                _ = &mut result => bail!("Transfer ended before backoff cancellation"),
+                observed = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if app.db.task_logs(&task.id)?.iter().any(|entry| entry.message.contains("retry 1/2")) {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }) => observed??,
+            }
+            cancel.cancel();
+        }
+        let error = tokio::time::timeout(Duration::from_secs(15), result)
+            .await?
+            .err()
+            .context("Fixture must fail")?;
+        let message = format!("{error:#}");
+        if cancel_backoff {
+            assert!(message.contains("Operation interrupted"));
+        }
+        Ok(message)
+    }
+
     #[tokio::test]
     async fn stream_process_has_bounded_retries_and_cancellable_backoff() -> Result<()> {
         let root = tempfile::tempdir()?;
         let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
-        #[cfg(windows)]
-        let (executable, prefix) = {
-            let script = root.path().join("stream.ps1");
-            std::fs::write(
-                &script,
-                "Add-Content -LiteralPath $args[0] -Value attempt; [Console]::Error.WriteLine($args[1]); exit 1",
-            )?;
-            (
-                PathBuf::from("powershell.exe"),
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-ExecutionPolicy".into(),
-                    "Bypass".into(),
-                    "-File".into(),
-                    script.to_string_lossy().into(),
-                ],
-            )
-        };
-        #[cfg(not(windows))]
-        let (executable, prefix) = {
-            let script = root.path().join("stream.sh");
-            std::fs::write(
-                &script,
-                "printf 'attempt\\n' >> \"$1\"; printf '%s\\n' \"$2\" >&2; exit 1",
-            )?;
-            (
-                PathBuf::from("/bin/sh"),
-                vec![script.to_string_lossy().into()],
-            )
-        };
+        let (executable, prefix) = retry_fixture(
+            root.path(),
+            "Add-Content -LiteralPath $args[0] -Value attempt; [Console]::Error.WriteLine($args[1]); exit 1",
+            "printf 'attempt\\n' >> \"$1\"; printf '%s\\n' \"$2\" >&2; exit 1",
+        )?;
         for (message, attempts, cancel_backoff) in [
             ("Connection reset by peer", 3, false),
             ("HTTP Error 403: Forbidden", 1, false),
@@ -3193,28 +3701,7 @@ mod tests {
                 &cancel,
                 Arc::new(|_, _| {}),
             );
-            tokio::pin!(result);
-            if cancel_backoff {
-                tokio::select! {
-                    _ = &mut result => bail!("Transfer ended before backoff cancellation"),
-                    observed = tokio::time::timeout(Duration::from_secs(10), async {
-                        loop {
-                            if app.db.task_logs(&task.id)?.iter().any(|entry| entry.message.contains("retry 1/2")) {
-                                return Ok::<_, anyhow::Error>(());
-                            }
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    }) => observed??,
-                }
-                cancel.cancel();
-            }
-            let error = tokio::time::timeout(Duration::from_secs(15), result)
-                .await?
-                .err()
-                .context("Fixture must fail")?;
-            if cancel_backoff {
-                assert!(format!("{error:#}").contains("Operation interrupted"));
-            }
+            failed_attempt(&app, &task, &cancel, cancel_backoff, result).await?;
             assert_eq!(std::fs::read_to_string(counter)?.lines().count(), attempts);
         }
         app.shutdown().await?;
@@ -3227,41 +3714,12 @@ mod tests {
         let task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
         let counter = root.path().join("attempts");
-        #[cfg(windows)]
-        let (executable, args) = {
-            let script = root.path().join("metadata.ps1");
-            std::fs::write(
-                &script,
-                "$count = if (Test-Path -LiteralPath $args[0]) { [int](Get-Content -LiteralPath $args[0]) } else { 0 }; $count++; [IO.File]::WriteAllText($args[0], [string]$count); [Console]::Error.WriteLine('Cookie: SID=metadata-log-canary'); if ($count -eq 1) { [Console]::Error.WriteLine('ERROR: HTTP Error 429'); exit 1 }; Write-Output '{\"ok\":true}'",
-            )?;
-            (
-                PathBuf::from("powershell.exe"),
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-ExecutionPolicy".into(),
-                    "Bypass".into(),
-                    "-File".into(),
-                    script.to_string_lossy().into(),
-                    counter.to_string_lossy().into(),
-                ],
-            )
-        };
-        #[cfg(not(windows))]
-        let (executable, args) = {
-            let script = root.path().join("metadata.sh");
-            std::fs::write(
-                &script,
-                "count=0; if [ -f \"$1\" ]; then count=$(cat \"$1\"); fi; count=$((count + 1)); printf %s \"$count\" > \"$1\"; echo 'Cookie: SID=metadata-log-canary' >&2; if [ \"$count\" -eq 1 ]; then echo 'ERROR: HTTP Error 429' >&2; exit 1; fi; echo '{\"ok\":true}'",
-            )?;
-            (
-                PathBuf::from("/bin/sh"),
-                vec![
-                    script.to_string_lossy().into(),
-                    counter.to_string_lossy().into(),
-                ],
-            )
-        };
+        let (executable, mut args) = retry_fixture(
+            root.path(),
+            "$count = if (Test-Path -LiteralPath $args[0]) { [int](Get-Content -LiteralPath $args[0]) } else { 0 }; $count++; [IO.File]::WriteAllText($args[0], [string]$count); [Console]::Error.WriteLine('Cookie: SID=metadata-log-canary'); if ($count -eq 1) { [Console]::Error.WriteLine('ERROR: HTTP Error 429'); exit 1 }; Write-Output '{\"ok\":true}'",
+            "count=0; if [ -f \"$1\" ]; then count=$(cat \"$1\"); fi; count=$((count + 1)); printf %s \"$count\" > \"$1\"; echo 'Cookie: SID=metadata-log-canary' >&2; if [ \"$count\" -eq 1 ]; then echo 'ERROR: HTTP Error 429' >&2; exit 1; fi; echo '{\"ok\":true}'",
+        )?;
+        args.push(counter.to_string_lossy().into());
         let cancel = CancellationToken::new();
         let output =
             metadata_process(&app, &executable, &args, &cancel, false, Some(&task)).await?;
@@ -3293,37 +3751,11 @@ mod tests {
     async fn metadata_process_classifies_verbose_errors_and_cancels_backoff() -> Result<()> {
         let root = tempfile::tempdir()?;
         let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
-        #[cfg(windows)]
-        let (executable, prefix) = {
-            let script = root.path().join("metadata-errors.ps1");
-            std::fs::write(
-                &script,
-                r#"Add-Content -LiteralPath $args[0] -Value attempt; [Console]::Error.WriteLine("[debug] Command-line config: ['--socket-timeout', '30']"); [Console]::Error.WriteLine('ERROR: ' + $args[1]); exit 1"#,
-            )?;
-            (
-                PathBuf::from("powershell.exe"),
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-ExecutionPolicy".into(),
-                    "Bypass".into(),
-                    "-File".into(),
-                    script.to_string_lossy().into(),
-                ],
-            )
-        };
-        #[cfg(not(windows))]
-        let (executable, prefix) = {
-            let script = root.path().join("metadata-errors.sh");
-            std::fs::write(
-                &script,
-                "printf 'attempt\\n' >> \"$1\"; printf '%s\\n' \"[debug] Command-line config: ['--socket-timeout', '30']\" \"ERROR: $2\" >&2; exit 1",
-            )?;
-            (
-                PathBuf::from("/bin/sh"),
-                vec![script.to_string_lossy().into()],
-            )
-        };
+        let (executable, prefix) = retry_fixture(
+            root.path(),
+            r#"Add-Content -LiteralPath $args[0] -Value attempt; [Console]::Error.WriteLine("[debug] Command-line config: ['--socket-timeout', '30']"); [Console]::Error.WriteLine('ERROR: ' + $args[1]); exit 1"#,
+            "printf 'attempt\\n' >> \"$1\"; printf '%s\\n' \"[debug] Command-line config: ['--socket-timeout', '30']\" \"ERROR: $2\" >&2; exit 1",
+        )?;
         for (message, retry) in [
             ("Video unavailable", false),
             ("Unable to extract requested data", false),
@@ -3338,34 +3770,14 @@ mod tests {
             args.extend([counter.to_string_lossy().into(), message.into()]);
             let cancel = CancellationToken::new();
             let result = metadata_process(&app, &executable, &args, &cancel, false, Some(&task));
-            tokio::pin!(result);
-            if retry {
-                tokio::select! {
-                    _ = &mut result => bail!("Metadata ended before backoff cancellation: {message}"),
-                    observed = tokio::time::timeout(Duration::from_secs(10), async {
-                        loop {
-                            if app.db.task_logs(&task.id)?.iter().any(|entry| entry.message.contains("retry 1/2")) {
-                                return Ok::<_, anyhow::Error>(());
-                            }
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    }) => observed??,
-                }
-                cancel.cancel();
-            }
-            let error = tokio::time::timeout(Duration::from_secs(15), result)
-                .await?
-                .err()
-                .context("Fixture must fail")?;
+            let error = failed_attempt(&app, &task, &cancel, retry, result).await?;
             assert_eq!(
                 std::fs::read_to_string(counter)?.lines().count(),
                 1,
                 "{message}"
             );
-            if retry {
-                assert!(format!("{error:#}").contains("Operation interrupted"));
-            } else {
-                assert!(format!("{error:#}").contains(message));
+            if !retry {
+                assert!(error.contains(message));
                 assert!(
                     !app.db
                         .task_logs(&task.id)?

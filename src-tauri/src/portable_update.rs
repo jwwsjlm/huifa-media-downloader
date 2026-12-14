@@ -170,7 +170,7 @@ fn extract(bytes: &[u8], destination: &Path, target: &str) -> Result<()> {
     let mut expanded = 0u64;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
-        let name = entry.name().to_owned();
+        let name = entry.name()?.into_owned();
         ensure!(
             !name.contains(['\\', ':', '\0']) && entry.enclosed_name().is_some(),
             "Unsafe portable archive path"
@@ -250,10 +250,9 @@ fn extract(bytes: &[u8], destination: &Path, target: &str) -> Result<()> {
             valid_tool(name),
             "Unexpected file in portable tool manifest"
         );
-        let actual = format!(
-            "{:x}",
-            Sha256::digest(fs::read(destination.join("tools").join(name))?)
-        );
+        let actual = hex::encode(Sha256::digest(fs::read(
+            destination.join("tools").join(name),
+        )?));
         ensure!(
             digest.as_str() == Some(actual.as_str()),
             "Portable tool checksum mismatch"
@@ -723,7 +722,7 @@ mod tests {
             .map(|name| {
                 (
                     name.to_string(),
-                    serde_json::json!(format!("{:x}", Sha256::digest(b"fixture tool"))),
+                    serde_json::json!(hex::encode(Sha256::digest(b"fixture tool"))),
                 )
             })
             .collect::<serde_json::Map<_, _>>();

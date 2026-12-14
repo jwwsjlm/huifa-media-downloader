@@ -8,8 +8,8 @@ const desktop = '__TAURI_INTERNALS__' in window;
 let csrfToken = '';
 let capabilities: Capabilities = { desktop, browserCookies: desktop, remoteBrowser: false, updates: desktop, directoryPicker: desktop };
 const nativeReadCommands = new Set(['snapshot', 'state.sync', 'tools.check']);
-type NativeWaiter = { resolve: (value: unknown) => void; reject: (reason: unknown) => void; cleanup: () => void };
-type NativeRead = { waiters: Set<NativeWaiter> };
+type NativeWaiter = (value: unknown, failed: boolean) => void;
+type NativeRead = { key: string; waiters: Set<NativeWaiter> };
 const nativeReads = new Map<string, NativeRead>();
 
 async function response<T>(result: Response): Promise<T> {
@@ -21,7 +21,15 @@ async function response<T>(result: Response): Promise<T> {
   if (result.status === 503) throw new Error('Service unavailable. Check that the server is running and try again.');
   if (!result.ok) {
     const message = value && typeof value === 'object' && 'error' in value ? value.error : undefined;
-    if (typeof message === 'string' && message && !/<[^>]*>|(?:authorization|password|api[-_ ]?key|token)\s*[:=]/i.test(message)) throw new Error(message);
+    if (typeof message === 'string' && message) {
+      if (!/<[^>]*>|(?:authorization|password|api[-_ ]?key|token)\s*[:=]/i.test(message)) throw new Error(message);
+      // yt-dlp may include <HTTPError ...> in an otherwise valid probe error.
+      // The numerical status is enough to present the appropriate next step.
+      if (result.status === 400 && /^Failed to (?:identify media or collection|parse video) with yt-dlp:/i.test(message)) {
+        const code = message.match(/\bHTTP Error (401|403|404|410|416|429|5\d\d)\b/i)?.[1];
+        if (code) throw new Error(`HTTP Error ${code}`);
+      }
+    }
     throw new Error(`Request failed (HTTP ${result.status}). Please try again.`);
   }
   if (!body.trim()) throw new Error('Server returned an empty response. Please try again.');
@@ -34,13 +42,14 @@ async function invoke<T>(name: string, args: Record<string, unknown> = {}): Prom
 function nativeCommand<T>(command: string, args: unknown, signal?: AbortSignal): Promise<T> {
   if (!nativeReadCommands.has(command)) return invoke<T>('command', { command, args });
   if (signal?.aborted) return Promise.reject(signal.reason);
+  const key = JSON.stringify(args);
   let pending = nativeReads.get(command);
   if (!pending) {
-    pending = { waiters: new Set() }; nativeReads.set(command, pending);
+    pending = { key, waiters: new Set() }; nativeReads.set(command, pending);
     const entry = pending;
     const settle = (value: unknown, failed: boolean) => {
       nativeReads.delete(command);
-      for (const waiter of entry.waiters) { waiter.cleanup(); if (failed) waiter.reject(value); else waiter.resolve(value); }
+      for (const waiter of entry.waiters) waiter(value, failed);
       entry.waiters.clear();
     };
     // Exactly one observer owns the uncancellable invoke. Timed-out callers are
@@ -49,8 +58,16 @@ function nativeCommand<T>(command: string, args: unknown, signal?: AbortSignal):
   }
   const entry = pending;
   return new Promise<T>((resolve, reject) => {
-    const abort = () => { entry.waiters.delete(waiter); waiter.cleanup(); reject(signal?.reason); };
-    const waiter: NativeWaiter = { resolve: value => resolve(value as T), reject, cleanup: () => signal?.removeEventListener('abort', abort) };
+    const cleanup = () => signal?.removeEventListener('abort', abort);
+    const abort = () => { entry.waiters.delete(waiter); cleanup(); reject(signal?.reason); };
+    const waiter: NativeWaiter = (value, failed) => {
+      cleanup();
+      // Serialize distinct requests behind the uncancellable one. Never return
+      // another cursor's delta or a snapshot with different options.
+      if (entry.key !== key) resolve(nativeCommand<T>(command, args, signal));
+      else if (failed) reject(value);
+      else resolve(value as T);
+    };
     entry.waiters.add(waiter); signal?.addEventListener('abort', abort, { once: true });
   });
 }
@@ -108,11 +125,38 @@ export const host = {
         return dispose;
       } catch (reason) { dispose(); throw reason; }
     }
-    const stream = new EventSource('/api/events');
-    stream.onopen = () => connection(true);
-    stream.onmessage = event => { try { listener(JSON.parse(event.data) as CoreEvent); } catch { connection(false); } };
-    stream.onerror = () => connection(false);
-    return () => stream.close();
+    let current: EventSource | undefined;
+    let timer: number | undefined;
+    let delay = 2000;
+    const connect = () => {
+      if (current) return;
+      window.clearTimeout(timer);
+      const stream = current = new EventSource('/api/events');
+      const lost = () => {
+        if (current !== stream) return;
+        current = undefined;
+        stream.close();
+        timer = window.setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 16_000);
+        connection(false);
+      };
+      stream.onopen = () => { if (current === stream) { delay = 2000; connection(true); } };
+      stream.onmessage = event => {
+        if (current !== stream) return;
+        try { listener(JSON.parse(event.data) as CoreEvent); } catch { lost(); }
+      };
+      stream.onerror = lost;
+    };
+    connect();
+    window.addEventListener('online', connect);
+    window.addEventListener('focus', connect);
+    return () => {
+      window.removeEventListener('online', connect);
+      window.removeEventListener('focus', connect);
+      window.clearTimeout(timer);
+      current?.close();
+      current = undefined;
+    };
   },
   assetUrl(id: string, kind = 'cover'): string {
     if (!desktop) return `/api/files/${encodeURIComponent(id)}?kind=${encodeURIComponent(kind)}`;

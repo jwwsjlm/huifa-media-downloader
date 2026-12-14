@@ -1,0 +1,317 @@
+{
+  "metadata": {
+    "system": "Windows x64, i5-14600KF, Rust 1.99.1, release",
+    "yt_dlp": "2026.12.12",
+    "source": "loopback, per-connection bandwidth limited to 4 MiB/s, 64 KiB writes, maximum 4 lanes",
+    "order": [
+      "before-after",
+      "after-before",
+      "before-after",
+      "after-before",
+      "before-after"
+    ],
+    "baseline": "workspace before transfer changes, both versions using the same updated runtime tools",
+    "baseline_source_sha256": "ad77b991477a017b14406d469941c13c60150c52ff1cff27cffd512d30329b10",
+    "fixture_sha256": "41ac45854774bdc23405a1d539470b837397438228b66fa7f9df9c42eebe4ee2",
+    "before_exe_sha256": "0e5701bb7174acab251fdc89a652cd258b8416d6a9c299bc7adcc30874d79e90",
+    "after_exe_sha256": "dd54047597c5802ec00baf6c14f7188e54e4a5ca16b079e3e4af26925841b8d1"
+  },
+  "cases": {
+    "ranges": {
+      "bytes": 16777347,
+      "before_samples": {
+        "seconds": [
+          5.3659023,
+          5.3313968,
+          5.3419942,
+          5.3087734,
+          5.3538758
+        ],
+        "peak": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "requests": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ]
+      },
+      "after_samples": {
+        "seconds": [
+          1.4795901,
+          1.0957568,
+          1.0897021,
+          1.0976641,
+          1.4242192
+        ],
+        "peak": [
+          4,
+          4,
+          4,
+          4,
+          4
+        ],
+        "requests": [
+          10,
+          10,
+          10,
+          10,
+          10
+        ]
+      },
+      "median_s": {
+        "before": 5.3419942,
+        "after": 1.0976641
+      },
+      "speedup": 4.8667,
+      "time_saved_pct": 79.45,
+      "effective_mib_per_s": {
+        "before": 2.9952,
+        "after": 14.5765
+      }
+    },
+    "split": {
+      "bytes": 8388642,
+      "before_samples": {
+        "seconds": [
+          4.5316444,
+          4.9083547,
+          4.5649364,
+          4.5443097,
+          4.5255905
+        ],
+        "peak": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "requests": [
+          2,
+          2,
+          2,
+          2,
+          2
+        ]
+      },
+      "after_samples": {
+        "seconds": [
+          2.4800368,
+          2.38308,
+          2.3625473,
+          2.9500501999999997,
+          2.4922153
+        ],
+        "peak": [
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "requests": [
+          2,
+          2,
+          2,
+          2,
+          2
+        ]
+      },
+      "median_s": {
+        "before": 4.5443097,
+        "after": 2.4800368
+      },
+      "speedup": 1.8324,
+      "time_saved_pct": 45.43,
+      "effective_mib_per_s": {
+        "before": 1.7605,
+        "after": 3.2258
+      }
+    },
+    "no_ranges": {
+      "bytes": 8388705,
+      "before_samples": {
+        "seconds": [
+          3.2738401,
+          3.3325393,
+          3.2773033,
+          3.2831492,
+          3.2735743
+        ],
+        "peak": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "requests": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ]
+      },
+      "after_samples": {
+        "seconds": [
+          2.0559212,
+          2.0499743,
+          2.0505083,
+          2.159962,
+          2.6373601
+        ],
+        "peak": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "requests": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ]
+      },
+      "median_s": {
+        "before": 3.2773033,
+        "after": 2.0559212
+      },
+      "speedup": 1.5941,
+      "time_saved_pct": 37.27,
+      "effective_mib_per_s": {
+        "before": 2.4411,
+        "after": 3.8912
+      }
+    },
+    "interrupted": {
+      "bytes": 8388705,
+      "before_samples": {
+        "seconds": [
+          3.2931323,
+          3.2671156,
+          3.3032169,
+          3.2714445,
+          3.2857602
+        ],
+        "peak": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "requests": [
+          2,
+          2,
+          2,
+          2,
+          2
+        ]
+      },
+      "after_samples": {
+        "seconds": [
+          2.1388261,
+          2.1229669,
+          2.1249605,
+          2.1368306,
+          2.1086094
+        ],
+        "peak": [
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "requests": [
+          10,
+          10,
+          10,
+          10,
+          10
+        ]
+      },
+      "median_s": {
+        "before": 3.2857602,
+        "after": 2.1249605
+      },
+      "speedup": 1.5463,
+      "time_saved_pct": 35.33,
+      "effective_mib_per_s": {
+        "before": 2.4348,
+        "after": 3.7648
+      }
+    },
+    "direct_task": {
+      "bytes": 9757582,
+      "sha256": "732803e08e465769afbeb09d5bfd402adbfc52acc58237fa8f011636561de7eb",
+      "before_samples": {
+        "seconds": [
+          6.0206294,
+          5.9198317,
+          5.9855493,
+          6.1038301,
+          5.9893944999999995
+        ],
+        "peak": [
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "requests": [
+          2,
+          2,
+          2,
+          2,
+          2
+        ]
+      },
+      "after_samples": {
+        "seconds": [
+          3.5611877,
+          4.3063068,
+          3.3006696,
+          3.2779371,
+          3.2618736999999998
+        ],
+        "peak": [
+          4,
+          4,
+          4,
+          4,
+          4
+        ],
+        "requests": [
+          7,
+          7,
+          7,
+          7,
+          7
+        ]
+      },
+      "median_s": {
+        "before": 5.9893944999999995,
+        "after": 3.3006696
+      },
+      "speedup": 1.8146,
+      "time_saved_pct": 44.89,
+      "effective_mib_per_s": {
+        "before": 1.5537,
+        "after": 2.8193
+      }
+    }
+  }
+}

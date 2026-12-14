@@ -11,19 +11,21 @@
     "tauri": "node ./tauri.mjs"
   },
   "dependencies": {
-    "@tauri-apps/api": "2.11.0",
-    "react": "^19.1.1",
-    "react-dom": "^19.1.1"
+    "@tauri-apps/api": "2.13.0",
+    "immutable": "5.2.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "2.11.0",
-    "@testing-library/react": "^16.3.0",
-    "@types/react": "^19.1.13",
-    "@types/react-dom": "^19.1.9",
-    "@vitejs/plugin-react": "^5.0.3",
-    "jsdom": "^26.1.0",
-    "typescript": "^5.9.2",
-    "vite": "^7.1.7",
-    "vitest": "4.1.12"
+    "@tauri-apps/cli": "2.13.1",
+    "@testing-library/react": "16.3.3",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "fast-check": "4.11.0",
+    "jsdom": "31.3.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.2",
+    "vitest": "5.1.2"
   }
 }

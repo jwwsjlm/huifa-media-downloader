@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 ARG USE_PREBUILT_FRONTEND=0
-FROM node:24-bookworm-slim AS frontend-0
+FROM node:26-bookworm-slim AS frontend-0
 WORKDIR /source/frontend
 COPY frontend/package*.json ./
 RUN npm ci
@@ -13,7 +13,7 @@ COPY frontend/dist/ /source/frontend/dist/
 
 FROM frontend-${USE_PREBUILT_FRONTEND} AS frontend
 
-FROM rust:1.99-bookworm AS rust
+FROM rust:1.100-bookworm AS rust
 ARG TARGETARCH
 WORKDIR /source
 COPY Cargo.toml Cargo.lock runtime-tool-lock.json ./

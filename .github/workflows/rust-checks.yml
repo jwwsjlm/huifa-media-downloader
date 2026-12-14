@@ -16,10 +16,10 @@ jobs:
   frontend:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci --prefix frontend
@@ -27,7 +27,14 @@ jobs:
       - run: npm run build --prefix frontend
       - run: node --test tests/*.test.mjs
       - run: node scripts/acquire-rust-tools.mjs --self-test
-      - uses: actions/upload-artifact@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.15'
+      - name: Check invariant proofs and counterexamples
+        run: |
+          python -m pip install --only-binary=:all: -r tests/requirements.txt
+          python tests/prove_invariants.py
+      - uses: actions/upload-artifact@v7
         with:
           name: checked-frontend
           path: frontend/dist
@@ -41,10 +48,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -64,10 +71,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
@@ -75,7 +82,7 @@ jobs:
         with:
           cache-on-failure: true
       - run: npm ci --prefix frontend
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: checked-frontend
           path: frontend/dist
@@ -88,7 +95,7 @@ jobs:
         run: cargo build --locked --release -p huifa-desktop --features tauri/custom-protocol
       - name: Verify normal startup and visible initialization failures
         run: ./scripts/check-windows-startup.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: windows-startup-${{ matrix.os }}
@@ -110,16 +117,16 @@ jobs:
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: '24'
-      - uses: actions/download-artifact@v4
+          node-version: '26'
+      - uses: actions/download-artifact@v8
         with:
           name: checked-frontend
           path: frontend/dist
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/${{ matrix.arch }}

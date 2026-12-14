@@ -2,13 +2,16 @@
 use crate::{
     App, DownloadOptions,
     download::{Cookies, base_args},
-    model::{text, validate_url},
+    model::{Task, text, validate_url},
     process,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 mod cache;
@@ -19,7 +22,19 @@ mod native_tests;
 #[derive(Default)]
 pub(crate) struct ResearchState {
     cache: Mutex<cache::Cache>,
-    engine: Mutex<Option<engine::Engine>>,
+    engine: Mutex<Option<Arc<engine::Engine>>>,
+}
+
+// Queries read one extra row to distinguish an exact final page from a full middle page.
+fn page<T>(
+    key: &str,
+    rows: &[T],
+    offset: usize,
+    limit: usize,
+    project: impl Fn(&T) -> Value,
+) -> Value {
+    let next = (rows.len() > limit).then(|| offset.saturating_add(limit));
+    json!({(key): rows.iter().take(limit).map(project).collect::<Vec<_>>(), "nextOffset": next})
 }
 
 impl App {
@@ -121,30 +136,7 @@ impl App {
             offset <= 10000 && (1..=100).contains(&limit),
             "Query page exceeds its limits"
         );
-        let query = text(args, "query").to_lowercase();
-        let values = if operation == "list_extractors" {
-            engine.extractors
-        } else {
-            engine.providers
-        };
-        let filtered = values
-            .into_iter()
-            .filter(|value| query.is_empty() || value.to_string().to_lowercase().contains(&query))
-            .collect::<Vec<_>>();
-        let key = if operation == "list_extractors" {
-            "extractors"
-        } else {
-            "providers"
-        };
-        let mut result = json!({"version":engine.version,"total":filtered.len(),"nextOffset":if offset+limit<filtered.len(){Some(offset+limit)}else{None}});
-        result[key] = json!(
-            filtered
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .collect::<Vec<_>>()
-        );
-        Ok(result)
+        Ok(engine.list(operation, text(args, "query"), offset, limit))
     }
 
     pub fn mcp_settings(&self) -> Result<Value> {
@@ -199,43 +191,58 @@ impl App {
             .db
             .tasks()?
             .iter()
-            .map(|task| {
-                let public = task.public();
-                let mut value = project(
-                    &public,
-                    &[
-                        "id",
-                        "kind",
-                        "title",
-                        "status",
-                        "stage",
-                        "live",
-                        "priority",
-                        "progress",
-                        "speed",
-                        "eta",
-                        "size",
-                        "sourceInfo",
-                        "mediaInfo",
-                        "error",
-                        "warnings",
-                        "createdAt",
-                    ],
-                );
-                if let Some(error) = value["error"].as_str() {
-                    value["error"] = json!(self.research_error(error));
-                }
-                value["warnings"] = json!(
-                    task.warnings
-                        .iter()
-                        .map(|warning| self.research_error(warning))
-                        .collect::<Vec<_>>()
-                );
-                value["files"] = public["files"].clone();
-                value["destinationConflict"] = public["destinationConflict"].clone();
-                value
-            })
+            .map(|task| self.research_task_view(task))
             .collect())
+    }
+    pub fn research_download(&self, id: &str) -> Result<Value> {
+        let task = self
+            .db
+            .find_task(id)?
+            .filter(|task| task.status != "retained")
+            .context("Download task not found")?;
+        Ok(self.research_task_view(&task))
+    }
+    pub fn research_downloads(&self, offset: usize, limit: usize) -> Result<Value> {
+        let rows = self.db.visible_tasks(offset, limit.saturating_add(1))?;
+        Ok(page("tasks", &rows, offset, limit, |task| {
+            self.research_task_view(task)
+        }))
+    }
+    fn research_task_view(&self, task: &Task) -> Value {
+        let public = task.public();
+        let mut value = project(
+            &public,
+            &[
+                "id",
+                "kind",
+                "title",
+                "status",
+                "stage",
+                "live",
+                "priority",
+                "progress",
+                "speed",
+                "eta",
+                "size",
+                "sourceInfo",
+                "mediaInfo",
+                "error",
+                "warnings",
+                "createdAt",
+            ],
+        );
+        if let Some(error) = value["error"].as_str() {
+            value["error"] = json!(self.research_error(error));
+        }
+        value["warnings"] = json!(
+            task.warnings
+                .iter()
+                .map(|warning| self.research_error(warning))
+                .collect::<Vec<_>>()
+        );
+        value["files"] = public["files"].clone();
+        value["destinationConflict"] = public["destinationConflict"].clone();
+        value
     }
     pub fn research_media(
         &self,
@@ -245,37 +252,19 @@ impl App {
         query: &str,
     ) -> Result<Value> {
         if let Some(id) = id {
-            return Ok(self
-                .db
-                .media()?
-                .into_iter()
-                .find(|media| media.id == id)
-                .context("Media not found")?
-                .public());
+            return Ok(self.db.find_media(id)?.context("Media not found")?.public());
         }
-        let query = query.to_lowercase();
-        let media: Vec<_> = self
-            .db
-            .media()?
-            .into_iter()
-            .filter(|media| {
-                query.is_empty()
-                    || format!("{} {}", media.title, media.filename)
-                        .to_lowercase()
-                        .contains(&query)
-            })
-            .collect();
-        Ok(
-            json!({"media":media.iter().rev().skip(offset).take(limit).map(crate::model::Media::public).collect::<Vec<_>>(),"nextOffset":if offset+limit<media.len(){Some(offset+limit)}else{None}}),
-        )
+        let media = self.db.media_page(offset, limit.saturating_add(1), query)?;
+        Ok(page(
+            "media",
+            &media,
+            offset,
+            limit,
+            crate::model::Media::public,
+        ))
     }
     pub async fn research_convert_media(&self, id: &str, encoder: &str) -> Result<Value> {
-        let media = self
-            .db
-            .media()?
-            .into_iter()
-            .find(|media| media.id == id)
-            .context("Media not found")?;
+        let media = self.db.find_media(id)?.context("Media not found")?;
         self.command(
             "tasks.convert",
             json!({"id":media.task_id,"encoder":encoder}),
@@ -371,10 +360,12 @@ impl App {
             self.credential_snapshot(&options, &url)?
         };
         let comment_key = format!(
-            "{}:{}:{:x}",
+            "{}:{}:{}",
             url,
             text(args, "sort"),
-            Sha256::digest(cookie.as_deref().unwrap_or_default().as_bytes())
+            hex::encode(Sha256::digest(
+                cookie.as_deref().unwrap_or_default().as_bytes()
+            ))
         );
         if operation == "get_video_comments" {
             validate_comment_sort(&url, text(args, "sort"))?;
@@ -1167,6 +1158,165 @@ fn parse_vtt(source: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_pages_preserve_order_filtering_and_terminal_offsets() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
+        let mut items = vec![];
+        for (i, title) in ["Été", "東京", "Summer", "été", "Summer ÉTÉ", "春天"]
+            .iter()
+            .enumerate()
+        {
+            let mut task = crate::tests::paused_task(Default::default());
+            task.stage("completed", "completed", Some(100.0));
+            app.db.insert_task(&task)?;
+            let media = crate::model::Media {
+                id: i.to_string(),
+                task_id: task.id.clone(),
+                title: title.to_string(),
+                filename: format!("{i}.mp4"),
+                size: i as u64,
+                duration: 1.0,
+                path: app.config.download_dir.join(format!("{i}.mp4")),
+                assets: vec![],
+                media_info: None,
+            };
+            app.db.complete(&task, &media)?;
+            if i % 3 == 1 {
+                app.db.remove_task(&task, false)?;
+                assert_eq!(
+                    app.research_download(&task.id).unwrap_err().to_string(),
+                    "Download task not found"
+                );
+            }
+            items.push(media.public());
+        }
+        let tasks = app.research_tasks()?;
+        assert_eq!(tasks.len(), 4);
+        for task in &tasks {
+            assert_eq!(&app.research_download(task["id"].as_str().unwrap())?, task);
+        }
+        for offset in (0..=7).chain([usize::MAX]) {
+            for limit in 1..=7 {
+                let expected: Vec<_> = tasks.iter().skip(offset).take(limit).collect();
+                let next = offset.saturating_add(limit);
+                let before = app.db.task_read_count();
+                assert_eq!(
+                    app.research_downloads(offset, limit)?,
+                    json!({"tasks":expected, "nextOffset": (next < tasks.len()).then_some(next)})
+                );
+                assert!(app.db.task_read_count() - before <= limit + 1);
+            }
+        }
+        for item in &items {
+            assert_eq!(&app.research_media(item["id"].as_str(), 0, 1, "")?, item);
+        }
+        for (query, indexes) in [
+            ("", vec![0, 1, 2, 3, 4, 5]),
+            ("Été", vec![0, 3, 4]),
+            ("京 1.MP4", vec![1]),
+            ("none", vec![]),
+        ] {
+            for offset in (0..=7).chain([usize::MAX]) {
+                for limit in 1..=7 {
+                    let expected: Vec<_> = indexes
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|&i| &items[i])
+                        .collect();
+                    let next = offset.saturating_add(limit);
+                    assert_eq!(
+                        app.research_media(None, offset, limit, query)?,
+                        json!({"media":expected, "nextOffset": (next < indexes.len()).then_some(next)})
+                    );
+                }
+            }
+        }
+        app.shutdown().await
+    }
+
+    #[tokio::test]
+    #[ignore = "HUIFA_PERF=catalog cargo test --release -p huifa-core catalog_performance -- --ignored --nocapture"]
+    async fn catalog_performance() -> Result<()> {
+        if std::env::var("HUIFA_PERF").as_deref() != Ok("catalog") {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
+        for i in 0..10_000 {
+            let mut task = crate::tests::paused_task(Default::default());
+            task.id = i.to_string();
+            task.title = format!("Video {i}");
+            task.url = format!("https://example.test/{i}");
+            task.download_dir = Some(app.config.download_dir.clone());
+            if i != 0 {
+                task.stage("completed", "completed", Some(100.0));
+                task.completed_at = Some(task.created_at.clone());
+            }
+            app.db.insert_task(&task)?;
+            if i != 0 {
+                app.db.complete(
+                    &task,
+                    &crate::model::Media {
+                        id: task.id.clone(),
+                        task_id: task.id.clone(),
+                        title: task.title.clone(),
+                        filename: format!("{i}.mp4"),
+                        size: i,
+                        duration: 1.0,
+                        path: app.config.download_dir.join(format!("{i}.mp4")),
+                        assets: vec![],
+                        media_info: None,
+                    },
+                )?;
+            }
+        }
+        for operation in [
+            "get_download",
+            "list_downloads",
+            "get_media",
+            "list_media",
+            "tasks.prioritize",
+            "tasks.pauseAll",
+        ] {
+            let mut times = Vec::new();
+            for run in 0..11 {
+                let start = std::time::Instant::now();
+                let value = match operation {
+                    "get_download" => app.research_download("0")?,
+                    "list_downloads" => app.research_downloads(20, 20)?,
+                    "get_media" => app.research_media(Some("1"), 0, 1, "")?,
+                    "list_media" => app.research_media(None, 20, 20, "")?,
+                    _ => app.command(operation, json!({"id":"0"})).await?,
+                };
+                if run >= 2 {
+                    times.push(start.elapsed().as_secs_f64() * 1e3);
+                }
+                match operation {
+                    "get_download" => assert_eq!(value["id"], "0"),
+                    "list_downloads" => assert_eq!(
+                        (&value["tasks"][0]["id"], &value["nextOffset"]),
+                        (&json!("9979"), &json!(40))
+                    ),
+                    "get_media" => assert_eq!(value["id"], "1"),
+                    "list_media" => assert_eq!(
+                        (&value["media"][0]["id"], &value["nextOffset"]),
+                        (&json!("21"), &json!(40))
+                    ),
+                    "tasks.prioritize" => assert_eq!(value["priority"], run + 1),
+                    _ => assert_eq!(value, true),
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "CATALOG {operation} median_ms={:.6} samples_ms={times:?}",
+                times[4]
+            );
+        }
+        app.shutdown().await
+    }
     #[tokio::test]
     async fn task_recovery_projection_keeps_conflicts_public_without_paths_or_source_urls()
     -> Result<()> {

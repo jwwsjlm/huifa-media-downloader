@@ -9,7 +9,9 @@
 - `frontend`：两个宿主共用的 React 界面；`languages` 保存中英文语言包。
 - `scripts` 和 `.github/workflows`：工具版本、版本同步、发行产物与发布。
 
-使用 Node.js 24 和 Rust stable。Windows 需要 Visual Studio C++ Build Tools 和 WebView2；Ubuntu 桌面构建需要 `libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev build-essential`。Docker 依赖由 Dockerfile 提供。
+构建和 CI 使用 [Node.js 26 LTS](https://nodejs.org/en/about/previous-releases) 和 Rust stable。Windows 需要 Visual Studio C++ Build Tools 和 WebView2。Ubuntu 桌面构建需要 `libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev build-essential`。Docker 构建阶段使用 [Node 26](https://raw.githubusercontent.com/docker-library/official-images/master/library/node) 和 [Rust 1.100](https://raw.githubusercontent.com/docker-library/official-images/master/library/rust) 的 Bookworm 镜像。
+
+Windows 桌面端的 `windows` 依赖需和 [webview2-com 0.39.1](https://docs.rs/crate/webview2-com/0.39.1) 使用的 COM 接口类型一致。目前共同使用 0.62 系列。升级时一起检查原生登录和窗口回调。`windows-sys` 是独立依赖。
 
 ## 本机运行
 
@@ -35,6 +37,8 @@ npm test --prefix frontend
 npm run build --prefix frontend
 node --test tests/*.test.mjs
 node scripts/acquire-rust-tools.mjs --self-test
+python -m pip install --only-binary=:all: -r tests/requirements.txt
+python tests/prove_invariants.py
 cargo fmt --all --check
 cargo test --locked --release -p huifa-core -p huifa-mcp -p huifa-server -- --include-ignored --test-threads=1
 cargo clippy --locked -p huifa-core -p huifa-mcp -p huifa-server --all-targets -- -D warnings
@@ -45,9 +49,24 @@ cargo test --locked -p huifa-desktop
 
 真实媒体测试需要已下载的官方工具；`HUIFA_TEST_TOOLS` 可指定其目录。完整的 `--include-ignored` 验收还会下载兼容归档并查询上游 FFmpeg 标签，需要互联网。使用发布构建运行验收，使大型冻结工具的校验耗时与发行程序一致。测试覆盖分离音视频、队列预算、处理失败离线恢复、发布日志恢复、多音轨、字幕重定时、章节切片、封面片头及音频输出。
 
-性能基准、优化前后结果和复现方式见 [2026-10-16 性能审计](PERFORMANCE_AUDIT.md)。
+建议在独立 Python 环境中运行证明脚本。[不变量与回归映射](INVARIANTS.md)包含模型前提、反例、历史修复以及目录和任务队列基准。旧版测量方法见 [2026-10-16 性能审计](PERFORMANCE_AUDIT.md)。
 
 容器执行 `node scripts/check-rust-container.mjs` 和 `node docker/check-browser.mjs`，用 `HUIFA_IMAGE`、`HUIFA_PLATFORM` 指定镜像。它们创建并清理独立测试容器和数据卷。
+
+### 复测下载和中断恢复
+
+[传输测试](../crates/core/src/tests/transfers.rs)在本机回环地址提供确定内容。每条连接设为 4 MiB/s，单任务并发设为 4。用发布模式运行，关闭其他占用磁盘和 CPU 的构建任务。下面的 PowerShell 命令额外启用测速，普通测试不会自动连续测速。
+
+```powershell
+$env:HUIFA_TEST_TOOLS = (Resolve-Path -LiteralPath runtime-tools).Path
+$env:HUIFA_TRANSFER_BENCH = '5'
+cargo test --locked --release -p huifa-core --lib transfer_tests::transfer_throughput -- --ignored --nocapture --test-threads=1
+Remove-Item Env:HUIFA_TRANSFER_BENCH
+```
+
+每个 `TRANSFER` 记录含输入大小、请求次数、最大同时传输连接数、耗时。前四组从选定格式开始，到生成来源清单结束，随后逐字节核对结果。最后一组从 `tasks.add` 到 `completed`，包括本地解析、下载、处理和保存，再用 FFmpeg 解码检查。不同检出目录比较时要使用独立构建产物，确认代码和测试二进制一一对应。数据及测量边界见[传输基准](INVARIANTS.md#文件传输与续传)。
+
+完整验收还会验证 HLS 中间缺片时不发布残片，恢复该片后可点重试并解码全部帧。直链测试包含传输中断、缓存损坏、限流、内容版本变化、区间错误和服务器忽略分段等情况。
 
 ## GitHub Actions 正式发布
 

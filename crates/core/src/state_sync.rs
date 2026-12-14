@@ -10,6 +10,7 @@ const MAX_EVENTS: usize = 2048;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) struct History {
+    pub(crate) epoch: uuid::Uuid,
     pub(crate) revision: u64,
     floor: u64,
     bytes: usize,
@@ -18,7 +19,7 @@ pub(crate) struct History {
 
 impl Default for History {
     fn default() -> Self {
-        // Microseconds distinguish restarts while remaining exactly representable in JavaScript.
+        // Keep the clock-based cursor for older clients. Only the epoch identifies the history.
         static LAST: AtomicU64 = AtomicU64::new(0);
         let clock = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -32,6 +33,7 @@ impl Default for History {
 impl History {
     fn starting_at(revision: u64) -> Self {
         Self {
+            epoch: uuid::Uuid::new_v4(),
             revision,
             floor: revision,
             bytes: 0,
@@ -49,6 +51,7 @@ impl History {
         let event = Event {
             kind: kind.into(),
             data,
+            epoch: self.epoch,
             revision: self.revision,
         };
         let bytes = serde_json::to_vec(&event).map_or(MAX_BYTES + 1, |value| value.len());
@@ -77,6 +80,15 @@ impl History {
         };
         json!({"revision":self.revision,"reset":reset,"events":events})
     }
+
+    pub(crate) fn sync_client(&self, since: u64, epoch: Option<&Value>) -> Value {
+        if let Some(epoch) = epoch
+            && epoch.as_str().and_then(|s| uuid::Uuid::parse_str(s).ok()) != Some(self.epoch)
+        {
+            return json!({"revision":self.revision, "reset":true, "events":[]});
+        }
+        self.sync(since)
+    }
 }
 
 #[cfg(test)]
@@ -97,6 +109,17 @@ mod tests {
             restarted.sync(previous.revision),
             json!({"revision":14,"reset":false,"events":[]})
         );
+        for since in 11..=15 {
+            for foreign in [json!(previous.epoch), json!("invalid"), Value::Null] {
+                let result = restarted.sync_client(since, Some(&foreign));
+                assert_eq!(result["reset"], true);
+                assert_eq!(result["events"], json!([]));
+            }
+            assert_eq!(
+                restarted.sync_client(since, Some(&json!(restarted.epoch))),
+                restarted.sync(since)
+            );
+        }
     }
 
     #[test]
@@ -150,8 +173,22 @@ mod tests {
             .await?;
         app.command("tasks.delete", json!({"id":task.id})).await?;
         let sync = app.command("state.sync", json!({"since":since})).await?;
+        assert!(snapshot["epoch"].is_string());
+        assert_eq!(
+            app.command(
+                "state.sync",
+                json!({"since":since, "epoch":snapshot["epoch"]})
+            )
+            .await?,
+            sync
+        );
         assert_eq!(sync["reset"], false);
         let events = sync["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|event| event["epoch"] == snapshot["epoch"])
+        );
         assert_eq!(events[0]["kind"], "task.upsert");
         assert_eq!(events[1]["data"]["status"], "completed");
         assert_eq!(events.last().unwrap()["kind"], "task.remove");
@@ -205,6 +242,14 @@ mod tests {
                 .take_while(|(_, total)| *total <= MAX_BYTES)
                 .map(|(event, _)| event)
                 .collect();
+            #[cfg(windows)]
+            {
+                let bytes = retained
+                    .iter()
+                    .map(|event| serde_json::to_vec(event).unwrap().len())
+                    .sum();
+                assert_eq!(history.retained(), (retained.len(), bytes));
+            }
             let revision = history.revision;
             let floor = revision - retained.len() as u64;
             let mut cursors = vec![

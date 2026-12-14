@@ -3,7 +3,7 @@ import type { Action } from './state';
 import type { RequestOptions } from './transport';
 import type { CoreEvent, Snapshot, StateSync, Task, TaskProgress } from './types';
 
-export const PROGRESS_INTERVAL_MS = 200;
+export const PROGRESS_INTERVAL_MS = 50;
 export const MAX_BUFFERED_EVENTS = 1024;
 export const MAX_BUFFERED_EVENT_BYTES = 4 * 1024 * 1024;
 const progressFields = new Set(['progress', 'stageProgress', 'stageIndeterminate', 'speed', 'eta', 'downloadedBytes', 'totalBytes', 'totalBytesEstimated']);
@@ -14,23 +14,32 @@ type SyncHost = {
 };
 type Options = {
   host: SyncHost; dispatch: Dispatch<Action>; getTask: (id: string) => Task | undefined; shouldPoll: () => boolean;
+  onRecovered?: (error: unknown) => void;
   onSnapshot: (snapshot: Snapshot, signal: AbortSignal) => void; onEvent: (event: CoreEvent) => void; onBufferedEvent?: (event: CoreEvent) => void; onError: (reason: unknown) => void;
 };
 export type StateSyncController = { dispose: () => void; refresh: () => Promise<void> };
 
 /** One state request at a time; revision gaps are repaired before later events
- * are applied. Only progress values can wait for the next 200 ms flush. */
+ * are applied. Only progress is coalesced. Hidden windows keep the slower cadence. */
 export function startStateSync(options: Options): StateSyncController {
   const { host, dispatch } = options;
   const lifetime = new AbortController();
   let disposed = false; let loaded = false; let buffering = true; let cursor: number | null = null;
+  let epoch: string | undefined;
   let connectionState: boolean | null = null;
   let needsSnapshot = true; let recoveryRequested = false; let requesting: Promise<void> | null = null;
   let reconcileRequired = false;
+  let retryAt = 0, retryDelay = 2000;
+  let reportedFailure: unknown;
   let unlisten: (() => void) | undefined; let subscribing = false; let progressTimer: ReturnType<typeof setTimeout> | undefined;
   let bufferedBytes = 0;
-  let knownTasks: Record<string, Task> = {};
+  const knownTasks = new Map<string, Task>();
   const buffered: CoreEvent[] = []; const progress = new Map<string, TaskProgress>();
+  const foreign = (event: CoreEvent) => epoch && event.epoch && event.epoch !== epoch;
+  const resetHistory = () => {
+    buffered.length = 0; bufferedBytes = 0;
+    needsSnapshot = true; buffering = true; recoveryRequested = false;
+  };
 
   const flushProgress = () => {
     if (progressTimer !== undefined) clearTimeout(progressTimer); progressTimer = undefined;
@@ -41,23 +50,23 @@ export function startStateSync(options: Options): StateSyncController {
     options.onEvent(event);
     if (event.kind === 'task.upsert') {
       const patch = event.data as unknown as Partial<Task> & { id: string }; const id = String(patch.id);
-      const previous = knownTasks[id] || options.getTask(id);
+      const previous = knownTasks.get(id) || options.getTask(id);
       const pureProgress = previous && Object.entries(patch).every(([key, value]) => {
         if (key === 'id' || progressFields.has(key)) return true;
         const before = previous[key as keyof Task];
         return before === value || typeof value === 'object' && JSON.stringify(before) === JSON.stringify(value);
       });
-      knownTasks[id] = { ...previous, ...patch, id } as Task;
+      knownTasks.set(id, { ...previous, ...patch, id } as Task);
       if (pureProgress) {
         const values = Object.fromEntries(Object.entries(patch).filter(([key]) => progressFields.has(key)));
         progress.set(id, { ...progress.get(id), ...values, id });
         if (progress.size >= MAX_BUFFERED_EVENTS) flushProgress();
-        else progressTimer ??= setTimeout(flushProgress, PROGRESS_INTERVAL_MS);
+        else progressTimer ??= setTimeout(flushProgress, document.hidden ? 200 : PROGRESS_INTERVAL_MS);
         return;
       }
     }
     flushProgress();
-    if (event.kind === 'task.remove') delete knownTasks[typeof event.data === 'string' ? event.data : String((event.data as { id: string }).id)];
+    if (event.kind === 'task.remove') knownTasks.delete(typeof event.data === 'string' ? event.data : String((event.data as { id: string }).id));
     dispatch({ type: 'event', event });
   };
   const buffer = (event: CoreEvent) => {
@@ -65,11 +74,12 @@ export function startStateSync(options: Options): StateSyncController {
     const bytes = JSON.stringify(event).length * 2;
     if (buffered.length >= MAX_BUFFERED_EVENTS || bufferedBytes + bytes > MAX_BUFFERED_EVENT_BYTES) {
       // Once history was discarded, only a new snapshot may establish a cursor.
-      buffered.length = 0; bufferedBytes = 0; needsSnapshot = true; buffering = true; return;
+      return resetHistory();
     }
     buffered.push(event); bufferedBytes += bytes;
   };
   const accept = (event: CoreEvent): boolean => {
+    if (foreign(event)) return false;
     const revision = revisionOf(event.revision);
     if (revision !== null && cursor !== null) {
       if (revision <= cursor) return true;
@@ -95,41 +105,49 @@ export function startStateSync(options: Options): StateSyncController {
     needsSnapshot = false; recoveryRequested = false;
     if (snapshotRequest) buffering = true;
     requesting = (async () => {
-      let followUp = false;
+      let followUp = false, failed = false;
       try {
         if (snapshotRequest) {
           const snapshot = await host.command<Snapshot>('snapshot', { includeTools: false }, { signal: lifetime.signal, timeoutMs: 10000 });
           if (disposed) return;
           progress.clear();
-          knownTasks = Object.fromEntries(snapshot.tasks.map(task => [task.id, task]));
-          cursor = revisionOf(snapshot.revision); loaded = true;
+          knownTasks.clear();
+          for (const task of snapshot.tasks) knownTasks.set(task.id, task);
+          cursor = revisionOf(snapshot.revision); epoch = snapshot.epoch; loaded = true;
           reconcileRequired = cursor !== null;
           dispatch({ type: 'snapshot', snapshot }); options.onSnapshot(snapshot, lifetime.signal);
         } else {
           const since = cursor!;
-          const result = await host.command<StateSync>('state.sync', { since: cursor }, { signal: lifetime.signal, timeoutMs: 10000 });
+          const result = await host.command<StateSync>('state.sync', epoch ? { since, epoch } : { since }, { signal: lifetime.signal, timeoutMs: 10000 });
           if (disposed) return;
-          if (result.reset || revisionOf(result.revision) === null || !Array.isArray(result.events)) {
-            // A confirmed history/epoch reset invalidates older buffered frames.
-            buffered.length = 0; bufferedBytes = 0; needsSnapshot = true; buffering = true; return;
-          }
-          if (result.revision < since) { reconcileRequired = true; followUp = true; return; }
+          if (result.reset || revisionOf(result.revision) === null || result.revision < since || !Array.isArray(result.events)) return resetHistory();
           for (const event of result.events) {
-            if (!accept(event)) { needsSnapshot = true; buffering = true; return; }
+            if (!accept(event)) return resetHistory();
           }
-          if (cursor !== null && result.revision > cursor) { needsSnapshot = true; buffering = true; return; }
+          if (cursor !== null && result.revision > cursor) return resetHistory();
           reconcileRequired = false;
         }
+        if (retryAt) options.onRecovered?.(reportedFailure);
+        retryAt = 0; retryDelay = 2000; reportedFailure = undefined;
         recoveryRequested = false; drain();
-        // A stale native read may have started before the observed gap. If its
-        // history still cannot close the gap, establish a fresh snapshot once.
-        if (!snapshotRequest && recoveryRequested) { needsSnapshot = true; buffering = true; recoveryRequested = false; }
+        // A gap still present after reconciliation cannot be closed by replaying
+        // the same frames. The next snapshot and its suffix supersede them.
+        if (!snapshotRequest && recoveryRequested) resetHistory();
         followUp = reconcileRequired;
       } catch (reason) {
-        if (!disposed) options.onError(reason);
+        failed = true;
+        if (!disposed) {
+          // Recovery requested during the first in-flight read (e.g. buffer
+          // overflow) gets one immediate replacement, then normal backoff.
+          followUp = !retryAt && (needsSnapshot || recoveryRequested);
+          if (!retryAt) { reportedFailure = reason; options.onError(reason); }
+          retryAt = performance.now() + retryDelay;
+          retryDelay = Math.min(retryDelay * 2, 16_000);
+          if (snapshotRequest) needsSnapshot = true;
+        }
       } finally {
         requesting = null;
-        if (!disposed && (needsSnapshot || recoveryRequested || followUp)) void sync();
+        if (!disposed && (followUp || !failed && (needsSnapshot || recoveryRequested))) void sync();
       }
     })();
     return requesting;
@@ -138,8 +156,10 @@ export function startStateSync(options: Options): StateSyncController {
     if (disposed) return;
     if (event.kind === 'snapshot.required' || event.kind === 'host.resync') { void sync(true); return; }
     if (event.kind === 'host.error') { options.onError((event.data as { message: string }).message); return; }
-    if (buffering) { if (loaded) options.onBufferedEvent?.(event); buffer(event); return; }
-    if (!accept(event)) { options.onBufferedEvent?.(event); buffering = true; buffer(event); recoveryRequested = true; void sync(); }
+    if (!buffering && accept(event)) return;
+    if (loaded && !foreign(event)) options.onBufferedEvent?.(event);
+    if (buffering) return buffer(event);
+    buffering = true; recoveryRequested = true; buffer(event); void sync();
   };
   const reconcile = () => { if (!disposed && document.visibilityState === 'visible') void sync(); };
   const subscribe = async () => {
@@ -160,16 +180,19 @@ export function startStateSync(options: Options): StateSyncController {
     } finally { subscribing = false; }
   };
   const timer = setInterval(() => {
+    if (performance.now() < retryAt) return;
     if (!unlisten) void subscribe();
-    if (!loaded || buffering || reconcileRequired || connectionState !== true || options.shouldPoll()) reconcile();
+    if (retryAt || !loaded || buffering || reconcileRequired || connectionState !== true || options.shouldPoll()) reconcile();
   }, 2000);
+  window.addEventListener('online', reconcile);
   window.addEventListener('focus', reconcile); document.addEventListener('visibilitychange', reconcile);
   void subscribe();
   const dispose = () => {
     disposed = true; lifetime.abort(); unlisten?.();
     clearInterval(timer); if (progressTimer !== undefined) clearTimeout(progressTimer);
-    progress.clear(); buffered.length = 0; bufferedBytes = 0; knownTasks = {};
+    progress.clear(); buffered.length = 0; bufferedBytes = 0; knownTasks.clear();
     window.removeEventListener('focus', reconcile); document.removeEventListener('visibilitychange', reconcile);
+    window.removeEventListener('online', reconcile);
   };
   return { dispose, refresh: async () => { await sync(true); while (requesting && !disposed) await requesting; } };
 }

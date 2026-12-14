@@ -43,6 +43,19 @@ pub(crate) async fn cache_preview(
     else {
         return Ok(None);
     };
+    // Only decode in the worker. Dropping a slow preview must never leave a
+    // detached writer recreating files after cancellation or task deletion.
+    let jpeg = tokio::task::spawn_blocking(move || decode_preview(bytes)).await??;
+    ensure!(!cancel.is_cancelled(), "Operation interrupted");
+    std::fs::create_dir_all(&directory)?;
+    let mut output = tempfile::NamedTempFile::new_in(&directory)?;
+    output.write_all(&jpeg)?;
+    output.as_file().sync_all()?;
+    output.persist(&target)?;
+    Ok(Some(target))
+}
+
+fn decode_preview(bytes: Vec<u8>) -> Result<Vec<u8>> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
@@ -56,15 +69,9 @@ pub(crate) async fn cache_preview(
         image
     }
     .to_rgb8();
-    ensure!(!cancel.is_cancelled(), "Operation interrupted");
-    std::fs::create_dir_all(&directory)?;
-    let mut output = tempfile::NamedTempFile::new_in(&directory)?;
-    image::DynamicImage::ImageRgb8(image)
-        .write_to(output.as_file_mut(), image::ImageFormat::Jpeg)?;
-    output.as_file_mut().flush()?;
-    output.as_file().sync_all()?;
-    output.persist(&target)?;
-    Ok(Some(target))
+    let mut output = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image).write_to(&mut output, image::ImageFormat::Jpeg)?;
+    Ok(output.into_inner())
 }
 
 pub(crate) async fn download(

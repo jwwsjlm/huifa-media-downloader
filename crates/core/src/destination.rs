@@ -218,10 +218,7 @@ pub(crate) async fn resolve(app: &App, id: &str, args: &Value) -> Result<Value> 
     let _adding = app.task_add_lock.lock().await;
     let mut task = app.db.task(id)?;
     ensure!(
-        matches!(
-            task.status.as_str(),
-            "failed" | "processing_failed" | "paused" | "cancelled"
-        ),
+        task.is_stopped(),
         "Stop this task before resolving its destination"
     );
     let mut destination = task
@@ -300,23 +297,7 @@ pub(crate) async fn resolve(app: &App, id: &str, args: &Value) -> Result<Value> 
         destination.confirmed = true;
     }
     task.destination = Some(destination);
-    task.error = None;
-    task.stage(
-        if task.manifest.is_some() {
-            "waiting_processing"
-        } else {
-            "queued"
-        },
-        if task.manifest.is_some() {
-            "waiting_processing"
-        } else {
-            "queued"
-        },
-        None,
-    );
-    app.save_task(&task)?;
-    app.schedule(id)?;
-    Ok(task.public())
+    app.requeue_stopped(task)
 }
 
 pub(crate) fn validate_approval(task: &Task, path: &Path) -> Result<bool> {

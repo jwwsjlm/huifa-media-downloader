@@ -26,7 +26,7 @@ let acceptCpuRetry: ((task: Task) => void) | undefined;
 
 function SelectedTaskState() {
   const { state } = useApp();
-  return <output aria-label="Selected task state">{JSON.stringify(state.tasks[state.view.taskSelection] || null)}</output>;
+  return <output aria-label="Selected task state">{JSON.stringify(state.tasks.get(state.view.taskSelection)! || null)}</output>;
 }
 function selectedTask(): Task { return JSON.parse(screen.getByLabelText('Selected task state').textContent!); }
 function emitTask(task: Task) { transport.listener?.({ kind: 'task.upsert', data: task as unknown as Json }); }

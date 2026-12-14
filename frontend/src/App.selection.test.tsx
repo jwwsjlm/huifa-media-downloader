@@ -17,6 +17,21 @@ beforeEach(() => transport.command.mockReset());
 function install(snapshot: Snapshot) { transport.command.mockImplementation(async command => command === 'snapshot' ? snapshot : command === 'tools.check' ? [] : true); }
 
 describe('task list multiple selection', () => {
+  it('collapses task details without discarding a batch or stealing the next selection', async () => {
+    install(makeSnapshot()); render(<AppProvider><App /></AppProvider>);
+    const list = await screen.findByRole('listbox');
+    const [first, second] = within(list).getAllByRole('option');
+    fireEvent.click(first);
+    fireEvent.click(second, { shiftKey: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Close task details' }));
+    expect(screen.queryByRole('complementary', { name: 'Task details' })).toBeNull();
+    expect(document.activeElement).toBe(list);
+    expect(within(list).getAllByRole('option', { selected: true })).toHaveLength(2);
+    fireEvent.click(first);
+    expect(within(screen.getByRole('complementary', { name: 'Task details' })).getByText('Alpha')).toBeTruthy();
+    expect(within(list).getAllByRole('option', { selected: true })).toEqual([first]);
+  });
+
   it('starts and reopens with no batch selection until the user selects tasks', async () => {
     install(makeSnapshot()); render(<AppProvider><App /></AppProvider>);
     let list = await screen.findByRole('listbox');

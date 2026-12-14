@@ -342,15 +342,19 @@ async fn queue_conversion_prepared(
                 "The target is too small to preserve the existing audio, subtitles and attachments"
             );
         }
-        if let Some(existing) = app.db.tasks()?.into_iter().find(|task| {
-            matches!(task.status.as_str(), "waiting_processing" | "processing")
-                && task.compression.as_ref() == Some(compression)
-                && task
-                    .manifest
-                    .as_ref()
-                    .and_then(|manifest| manifest.files.first())
-                    .is_some_and(|source| source.path == path)
-        }) {
+        if let Some(existing) = app
+            .db
+            .tasks_by_status(&["waiting_processing", "processing"])?
+            .into_iter()
+            .find(|task| {
+                task.compression.as_ref() == Some(compression)
+                    && task
+                        .manifest
+                        .as_ref()
+                        .and_then(|manifest| manifest.files.first())
+                        .is_some_and(|source| source.path == path)
+            })
+        {
             return Ok(existing.public());
         }
     }
@@ -1014,58 +1018,96 @@ pub(crate) async fn process_task(
         }
         args.extend(["-i".into(), input.path.to_string_lossy().into()]);
     }
-    let mut subtitle_indices = Vec::new();
-    if task.options.embed_subtitles && !deferred_mux {
-        for (path, language) in &subtitles {
-            let index = inputs.len() + subtitle_indices.len();
-            args.extend(["-i".into(), path.to_string_lossy().into()]);
-            subtitle_indices.push((index, language.clone()));
-        }
-    }
-    let mut next_input = inputs.len() + subtitle_indices.len();
-    let chapter_index = if (task.options.embed_chapters || task.options.sponsorblock_mode == "mark")
-        && !deferred_mux
-    {
-        let path = workspace.join("chapters.ffmetadata");
-        write_sync(&path, ffmetadata(&final_chapters).as_bytes())?;
-        args.extend([
-            "-f".into(),
-            "ffmetadata".into(),
-            "-i".into(),
-            path.to_string_lossy().into(),
-        ]);
-        let index = next_input;
-        next_input += 1;
-        Some(index)
-    } else {
-        None
-    };
-    let cover_index = if task.options.prepend_cover_enabled && !cover_copy {
+    // Only the final mux gets subtitles, chapters and a thumbnail. The intro,
+    // when re-encoded, belongs to the first pass and precedes those inputs.
+    let cover_index = (task.options.prepend_cover_enabled && !cover_copy).then(|| {
         args.extend([
             "-i".into(),
             intro.as_ref().unwrap().to_string_lossy().into(),
         ]);
-        let index = next_input;
-        next_input += 1;
-        Some(index)
+        inputs.len()
+    });
+    let tracks = if task.options.embed_subtitles {
+        subtitles.as_slice()
     } else {
-        None
+        &[]
     };
-    let embedded_cover_index = if task.options.embed_thumbnail
-        && !deferred_mux
-        && !matches!(extension.as_str(), "mkv" | "mka")
-    {
-        args.extend([
-            "-i".into(),
-            thumbnail
+    let attach = matches!(extension.as_str(), "mkv" | "mka");
+    let add_inputs = |args: &mut Vec<String>, first: usize| -> Result<_> {
+        for (path, _) in tracks {
+            args.extend(["-i".into(), path.to_string_lossy().into()]);
+        }
+        let next = first + tracks.len();
+        let chapters = if task.options.embed_chapters || task.options.sponsorblock_mode == "mark" {
+            let path = workspace.join("chapters.ffmetadata");
+            write_sync(&path, ffmetadata(&final_chapters).as_bytes())?;
+            args.extend([
+                "-f".into(),
+                "ffmetadata".into(),
+                "-i".into(),
+                path.to_string_lossy().into(),
+            ]);
+            Some(next)
+        } else {
+            None
+        };
+        let cover = if task.options.embed_thumbnail && !attach {
+            let path = thumbnail
                 .as_ref()
-                .context("Embedding a cover requires a saved thumbnail")?
-                .to_string_lossy()
-                .into(),
-        ]);
-        Some(next_input)
+                .context("Embedding a cover requires a saved thumbnail")?;
+            args.extend(["-i".into(), path.to_string_lossy().into()]);
+            Some(next + usize::from(chapters.is_some()))
+        } else {
+            None
+        };
+        Ok((chapters, cover))
+    };
+    let map_assets = |args: &mut Vec<String>, first: usize, cover: Option<usize>| -> Result<()> {
+        for (track, (_, language)) in tracks.iter().enumerate() {
+            args.extend(["-map".into(), format!("{}:s:0", first + track)]);
+            if deferred_mux || !language.is_empty() {
+                args.extend([
+                    format!("-metadata:s:s:{track}"),
+                    format!("language={language}"),
+                ]);
+            }
+        }
+        if !tracks.is_empty() {
+            args.extend([
+                "-c:s".into(),
+                subtitle_codec(extension, &task.options.subtitle_format).into(),
+            ]);
+        }
+        if task.options.embed_thumbnail {
+            let path = thumbnail.as_ref().context("A thumbnail is required")?;
+            if let Some(index) = cover {
+                let output_index = usize::from(video.is_some());
+                args.extend([
+                    "-map".into(),
+                    format!("{index}:v:0"),
+                    format!("-c:v:{output_index}"),
+                    "mjpeg".into(),
+                    format!("-disposition:v:{output_index}"),
+                    "attached_pic".into(),
+                ]);
+            } else {
+                args.extend([
+                    "-attach".into(),
+                    path.to_string_lossy().into(),
+                    "-metadata:s:t:0".into(),
+                    "mimetype=image/jpeg".into(),
+                    "-metadata:s:t:0".into(),
+                    "filename=cover.jpg".into(),
+                ]);
+            }
+        }
+        Ok(())
+    };
+    let first_asset = inputs.len() + usize::from(cover_index.is_some());
+    let (chapter_index, embedded_cover_index) = if deferred_mux {
+        (None, None)
     } else {
-        None
+        add_inputs(&mut args, first_asset)?
     };
     if cover_copy {
         args.extend(["-map".into(), "0:v:0".into()]);
@@ -1173,36 +1215,14 @@ pub(crate) async fn process_task(
             args.extend(["-map".into(), format!("{input}:{stream}")]);
         }
     }
-    for (index, language) in &subtitle_indices {
-        args.extend(["-map".into(), format!("{index}:s:0")]);
-        if !language.is_empty() {
-            args.extend([
-                format!("-metadata:s:s:{}", index - inputs.len()),
-                format!("language={language}"),
-            ]);
-        }
-    }
+    let inherit = if task.conversion { "0" } else { "-1" };
     if let Some(index) = chapter_index {
         args.extend(["-map_chapters".into(), index.to_string()]);
         set_chapter_metadata(&mut args, &final_chapters);
     } else {
-        args.extend([
-            "-map_chapters".into(),
-            if task.conversion {
-                "0".into()
-            } else {
-                "-1".into()
-            },
-        ]);
+        args.extend(["-map_chapters".into(), inherit.into()]);
     }
-    args.extend([
-        "-map_metadata".into(),
-        if task.conversion {
-            "0".into()
-        } else {
-            "-1".into()
-        },
-    ]);
+    args.extend(["-map_metadata".into(), inherit.into()]);
     if task.options.embed_metadata {
         for (key, value) in [
             ("title", text(&manifest.metadata, "title")),
@@ -1252,34 +1272,8 @@ pub(crate) async fn process_task(
             args.extend(["-b:a".into(), "192k".into()]);
         }
     }
-    if !subtitle_indices.is_empty() {
-        args.extend([
-            "-c:s".into(),
-            subtitle_codec(extension, &task.options.subtitle_format).into(),
-        ]);
-    }
-    if task.options.embed_thumbnail && !deferred_mux {
-        let path = thumbnail.as_ref().context("A thumbnail is required")?;
-        if matches!(extension.as_str(), "mkv" | "mka") {
-            args.extend([
-                "-attach".into(),
-                path.to_string_lossy().into(),
-                "-metadata:s:t:0".into(),
-                "mimetype=image/jpeg".into(),
-                "-metadata:s:t:0".into(),
-                "filename=cover.jpg".into(),
-            ]);
-        } else if let Some(index) = embedded_cover_index {
-            let output_index = usize::from(video.is_some());
-            args.extend([
-                "-map".into(),
-                format!("{index}:v:0"),
-                format!("-c:v:{output_index}"),
-                "mjpeg".into(),
-                format!("-disposition:v:{output_index}"),
-                "attached_pic".into(),
-            ]);
-        }
+    if !deferred_mux {
+        map_assets(&mut args, first_asset, embedded_cover_index)?;
     }
     if matches!(extension.as_str(), "mp4" | "m4a") {
         args.extend(["-movflags".into(), "+faststart".into()]);
@@ -1319,44 +1313,7 @@ pub(crate) async fn process_task(
             "-i".into(),
             encoded_output.to_string_lossy().into(),
         ];
-        let mut subtitle_indices = Vec::new();
-        let mut next_input = 1;
-        if task.options.embed_subtitles {
-            for (path, language) in &subtitles {
-                args.extend(["-i".into(), path.to_string_lossy().into()]);
-                subtitle_indices.push((next_input, language));
-                next_input += 1;
-            }
-        }
-        let chapters = if task.options.embed_chapters || task.options.sponsorblock_mode == "mark" {
-            let path = workspace.join("chapters.ffmetadata");
-            write_sync(&path, ffmetadata(&final_chapters).as_bytes())?;
-            args.extend([
-                "-f".into(),
-                "ffmetadata".into(),
-                "-i".into(),
-                path.to_string_lossy().into(),
-            ]);
-            let index = next_input;
-            next_input += 1;
-            Some(index)
-        } else {
-            None
-        };
-        let cover = if task.options.embed_thumbnail && !matches!(extension.as_str(), "mkv" | "mka")
-        {
-            args.extend([
-                "-i".into(),
-                thumbnail
-                    .as_ref()
-                    .context("A thumbnail is required")?
-                    .to_string_lossy()
-                    .into(),
-            ]);
-            Some(next_input)
-        } else {
-            None
-        };
+        let (chapters, cover) = add_inputs(&mut args, 1)?;
         args.extend([
             "-map".into(),
             "0".into(),
@@ -1370,43 +1327,7 @@ pub(crate) async fn process_task(
         if chapters.is_some() {
             set_chapter_metadata(&mut args, &final_chapters);
         }
-        for (track, (index, language)) in subtitle_indices.iter().enumerate() {
-            args.extend([
-                "-map".into(),
-                format!("{index}:s:0"),
-                format!("-metadata:s:s:{track}"),
-                format!("language={language}"),
-            ]);
-        }
-        if !subtitle_indices.is_empty() {
-            args.extend([
-                "-c:s".into(),
-                subtitle_codec(extension, &task.options.subtitle_format).into(),
-            ]);
-        }
-        if task.options.embed_thumbnail {
-            let path = thumbnail.as_ref().context("A thumbnail is required")?;
-            if matches!(extension.as_str(), "mkv" | "mka") {
-                args.extend([
-                    "-attach".into(),
-                    path.to_string_lossy().into(),
-                    "-metadata:s:t:0".into(),
-                    "mimetype=image/jpeg".into(),
-                    "-metadata:s:t:0".into(),
-                    "filename=cover.jpg".into(),
-                ]);
-            } else if let Some(index) = cover {
-                let index_out = usize::from(video.is_some());
-                args.extend([
-                    "-map".into(),
-                    format!("{index}:v:0"),
-                    format!("-c:v:{index_out}"),
-                    "mjpeg".into(),
-                    format!("-disposition:v:{index_out}"),
-                    "attached_pic".into(),
-                ]);
-            }
-        }
+        map_assets(&mut args, 1, cover)?;
         if matches!(extension.as_str(), "mp4" | "m4a") {
             args.extend(["-movflags".into(), "+faststart".into()]);
         }
@@ -3290,6 +3211,7 @@ fn set_chapter_metadata(args: &mut Vec<String>, chapters: &[Chapter]) {
     }
 }
 
+const FILENAME_BYTES: usize = 240;
 pub(crate) fn sanitize_filename(value: &str) -> String {
     let mut value = value
         .chars()
@@ -3302,39 +3224,44 @@ pub(crate) fn sanitize_filename(value: &str) -> String {
         })
         .take(120)
         .collect::<String>();
-    truncate_filename_bytes(&mut value, 240);
-    value = value.trim().trim_matches('.').trim_end().to_string();
+    truncate_filename_bytes(&mut value, FILENAME_BYTES);
+    let edge = |c: char| c == '.' || c.is_whitespace();
+    let value = value.trim_matches(edge);
     if value.is_empty() {
-        value = "media".into();
+        return "media".into();
     }
-    let name = value.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if matches!(
-        name.as_bytes(),
-        b"CON"
-            | b"PRN"
-            | b"AUX"
-            | b"NUL"
-            | [b'C', b'O', b'M', b'1'..=b'9']
-            | [b'L', b'P', b'T', b'1'..=b'9']
-    ) {
-        value.insert(0, '_');
+    let name = value
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || name
+            .strip_prefix("COM")
+            .or_else(|| name.strip_prefix("LPT"))
+            .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n))
+    {
+        // The prefix consumes one character and one byte of the same component budget.
+        let mut escaped = format!("_{value}");
+        let end = escaped
+            .char_indices()
+            .nth(120)
+            .map_or(FILENAME_BYTES, |(i, _)| i.min(FILENAME_BYTES));
+        truncate_filename_bytes(&mut escaped, end);
+        escaped.truncate(escaped.trim_end_matches(edge).len());
+        return escaped;
     }
-    value
+    value.into()
 }
 
 fn truncate_filename_bytes(value: &mut String, limit: usize) {
-    if value.len() > limit {
-        let mut end = limit;
-        while !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        value.truncate(end);
-    }
+    value.truncate(value.floor_char_boundary(limit));
 }
 
 fn bounded_filename(value: &str) -> String {
     let mut value = value.to_owned();
-    if value.len() > 240 {
+    if value.len() > FILENAME_BYTES {
         // Keep media IDs and multi-part attachment extensions when a long title must be shortened.
         let mut suffix = value
             .rfind(" [")
@@ -3345,15 +3272,16 @@ fn bounded_filename(value: &str) -> String {
                     .map(|index| value.split_off(index))
                     .unwrap_or_default()
             });
-        if suffix.len() > 240 {
-            let extension = suffix
+        if suffix.len() > FILENAME_BYTES {
+            let mut extension = suffix
                 .rfind('.')
                 .map(|index| suffix.split_off(index))
                 .unwrap_or_default();
-            truncate_filename_bytes(&mut suffix, 240usize.saturating_sub(extension.len()));
+            truncate_filename_bytes(&mut extension, FILENAME_BYTES);
+            truncate_filename_bytes(&mut suffix, FILENAME_BYTES - extension.len());
             suffix.push_str(&extension);
         }
-        truncate_filename_bytes(&mut value, 240usize.saturating_sub(suffix.len()));
+        truncate_filename_bytes(&mut value, FILENAME_BYTES - suffix.len());
         value.push_str(&suffix);
     }
     value
@@ -3394,7 +3322,7 @@ pub(crate) fn filename_with_id(task: &Task, extension: &str, source_id: &str) ->
     if name.ends_with(&format!(".{extension}")) {
         name
     } else {
-        format!("{name}.{extension}")
+        bounded_filename(&format!("{name}.{extension}"))
     }
 }
 
@@ -3641,17 +3569,7 @@ mod tests {
     #[ignore = "requires bundled FFmpeg/FFprobe runtimes; CPU and local fixtures only"]
     async fn copy_cover_intro_preserves_compressed_media_and_asset_timing() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools");
-        let tools = std::env::var_os("HUIFA_TEST_TOOLS")
-            .map(PathBuf::from)
-            .filter(|path| path.join("ffmpeg.exe").is_file())
-            .unwrap_or(bundled);
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("downloads"),
-            tool_dir: Some(tools),
-        })
-        .await?;
+        let app = App::open(crate::tests::native_config(root.path(), "downloads")).await?;
         let cancel = CancellationToken::new();
         let mut task = crate::tests::paused_task(app.freeze_tools().await?);
         task.options = DownloadOptions::parse(
@@ -3968,17 +3886,7 @@ mod tests {
     #[ignore = "requires bundled FFmpeg/FFprobe runtimes; CPU and local fixtures only"]
     async fn separate_live_capture_preserves_offsets_when_muxed_cut_and_prepended() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let tools = std::env::var_os("HUIFA_TEST_TOOLS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")
-            });
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: Some(tools),
-        })
-        .await?;
+        let app = App::open(crate::tests::native_config(root.path(), "output")).await?;
         let cancel = CancellationToken::new();
         let tools = app.freeze_tools().await?;
         let mut captured = Vec::new();
@@ -4336,17 +4244,7 @@ mod tests {
     #[ignore = "requires bundled FFmpeg/FFprobe runtimes"]
     async fn mov_subtitles_webm_transforms_and_cancelled_chapters() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let tool_dir = std::env::var_os("HUIFA_TEST_TOOLS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")
-            });
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: Some(tool_dir),
-        })
-        .await?;
+        let app = App::open(crate::tests::native_config(temp.path(), "output")).await?;
         let tools = app.freeze_tools().await?;
         let fixture = temp.path().join("fixture.mkv");
         let args: Vec<String> = [
@@ -5263,6 +5161,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn committed_cleanup_is_replayable_after_each_subset_of_file_removals() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::open(crate::tests::test_config(root.path(), "output")).await?;
+        let dir = &app.config.download_dir;
+        for mask in 0..16 {
+            let mut task = crate::tests::paused_task(Default::default());
+            task.kind = "assets".into();
+            let target = dir.join(format!("new-{mask}.txt"));
+            let temporary = target.with_extension("publish");
+            let obsolete = target.with_extension("old");
+            let backup = target.with_extension("bak");
+            write_sync(&target, b"published")?;
+            let (hash, size) = hash_file(&target)?;
+            if mask & 1 != 0 {
+                write_sync(&temporary, b"published")?;
+            }
+            if mask & 2 != 0 {
+                write_sync(&backup, b"backup")?;
+            }
+            if mask & 4 != 0 {
+                write_sync(&obsolete, b"obsolete")?;
+            }
+            task.previous_outputs = vec![obsolete.clone()];
+            task.publication = Some(Publication {
+                target: target.clone(),
+                temporary: temporary.clone(),
+                hash,
+                size,
+                backup: Some(backup.clone()),
+                committed: true,
+                duration: 0.0,
+                auxiliary: vec![],
+            });
+            task.stage("paused", "saving_results", None);
+            app.db.insert_task(&task)?;
+            if mask & 10 == 10 {
+                std::fs::write(&target, b"replaced")?;
+                assert!(prepare_redownload(&app, &task).await.is_err());
+                assert_eq!(std::fs::read(&backup)?, b"backup");
+                assert_eq!(std::fs::read(&target)?, b"replaced");
+                std::fs::write(&target, b"published")?;
+            } else if mask & 8 != 0 && temporary.exists() {
+                std::fs::write(&temporary, b"changed")?;
+                prepare_redownload(&app, &task).await?;
+                assert_eq!(std::fs::read(&temporary)?, b"changed");
+                assert!(!app.db.task(&task.id)?.warnings.is_empty());
+                std::fs::write(&temporary, b"published")?;
+            }
+            for _ in 0..2 {
+                prepare_redownload(&app, &task).await?;
+                let saved = app.db.task(&task.id)?;
+                assert_eq!(saved.status, "completed");
+                assert!(saved.previous_outputs.is_empty() && saved.warnings.is_empty());
+                assert_eq!(std::fs::read(&target)?, b"published");
+                assert!(!temporary.exists() && !backup.exists() && !obsolete.exists());
+            }
+        }
+        app.shutdown().await
+    }
+
+    #[tokio::test]
     async fn committed_cleanup_failure_warns_and_preserves_paths_for_a_later_retry() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let app = App::open(crate::tests::test_config(temp.path(), "output")).await?;
@@ -5591,17 +5550,7 @@ mod tests {
     async fn all_audio_tracks_maps_combined_and_separate_inputs_without_extra_video() -> Result<()>
     {
         let temp = tempfile::tempdir()?;
-        let tool_dir = std::env::var_os("HUIFA_TEST_TOOLS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")
-            });
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: Some(tool_dir),
-        })
-        .await?;
+        let app = App::open(crate::tests::native_config(temp.path(), "output")).await?;
         let mut task = crate::tests::paused_task(app.freeze_tools().await?);
         task.options.audio_track = "all".into();
         task.options.write_thumbnail = false;
@@ -5699,17 +5648,7 @@ mod tests {
     async fn conversion_options_extract_audio_and_embed_saved_assets_without_replacing_source()
     -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let tool_dir = std::env::var_os("HUIFA_TEST_TOOLS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")
-            });
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("output"),
-            tool_dir: Some(tool_dir),
-        })
-        .await?;
+        let app = App::open(crate::tests::native_config(temp.path(), "output")).await?;
         let path = app.config.download_dir.join("original.mp4");
         let args: Vec<String> = [
             "-hide_banner",
@@ -5992,6 +5931,53 @@ mod tests {
     fn filenames_cannot_escape_or_use_windows_devices() {
         assert_eq!(sanitize_filename("../CON"), "_CON");
         assert_eq!(sanitize_filename("CON"), "_CON");
+        let old_counterexample = format!("CON.{}ab", "字".repeat(78));
+        assert_eq!(sanitize_filename(&old_counterexample).len(), FILENAME_BYTES);
+        assert_eq!(sanitize_filename(" . CON .txt . "), "_CON .txt");
+        assert_eq!(sanitize_filename("com¹.txt"), "_com¹.txt");
         assert!(!sanitize_filename("../../foo\\bar").contains('/'));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn removals_preserve_the_order_and_duration_of_every_surviving_caption_and_chapter(
+            segments in proptest::collection::vec((0u8..32, 0u8..32), 0..12),
+            intro in 0u8..8,
+        ) {
+            let options = DownloadOptions { sponsorblock_mode: "remove".into(), ..Default::default() };
+            let cuts: Vec<_> = segments.iter().map(|&(a,b)| Chapter {
+                start: a.min(b).into(), end: a.max(b).into(), title: String::new()
+            }).collect();
+            let kept: Vec<_> = (0u8..32).filter(|i| !segments.iter().any(|(a,b)| a.min(b) <= i && i < a.max(b))).collect();
+            let result = keep_ranges(32.0, &options, &cuts);
+            proptest::prop_assert_eq!(result.is_ok(), !kept.is_empty());
+            if let Ok(ranges) = result {
+                let chapters: Vec<_> = (0u8..32).map(|i| Chapter { start:i.into(),end:(i+1).into(),title:i.to_string() }).collect();
+                let cues: Vec<_> = chapters.iter().map(|c| Cue { start:c.start,end:c.end,text:c.title.clone() }).collect();
+                let expected: Vec<_> = kept.iter().enumerate().map(|(i, n)| {
+                    let time = i as f64 + f64::from(intro);
+                    (time, time + 1.0, n.to_string())
+                }).collect();
+                let subtitles: Vec<_> = retime_cues(&cues, &ranges, intro.into()).into_iter().map(|c| (c.start,c.end,c.text)).collect();
+                let titles: Vec<_> = retime_chapters(&chapters, &ranges, intro.into()).into_iter().map(|c| (c.start,c.end,c.title)).collect();
+                proptest::prop_assert_eq!(&subtitles, &expected);
+                proptest::prop_assert_eq!(&titles, &expected);
+            }
+        }
+
+        #[test]
+        fn sanitized_components_are_bounded_and_idempotent(
+            prefix in proptest::sample::select(vec!["", "CON.", "prn.", "AUX.", "LPT9.", " . . ", "COM¹."]),
+            body in proptest::collection::vec(proptest::char::any(), 0..260),
+            tail in proptest::sample::select(vec!["", ". ", " . .", ".info.json"]),
+        ) {
+            let raw = format!("{prefix}{}{tail}", body.into_iter().collect::<String>());
+            let name = sanitize_filename(&raw);
+            proptest::prop_assert!(!name.is_empty() && name.len() <= FILENAME_BYTES && name.chars().count() <= 120);
+            proptest::prop_assert_eq!(sanitize_filename(&name), name);
+            proptest::prop_assert!(bounded_filename(&raw).len() <= FILENAME_BYTES);
+            let attachment = bounded_filename(&format!("{raw} [123].info.json"));
+            proptest::prop_assert!(attachment.len() <= FILENAME_BYTES && attachment.ends_with(" [123].info.json"));
+        }
     }
 }

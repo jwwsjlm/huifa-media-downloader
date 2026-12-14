@@ -3,8 +3,9 @@
 The React interface bundles `zh-CN.json` and `en-US.json`. Settings offers
 Simplified Chinese, English, or the system language. Translation keys are
 the English labels passed to `frontend/src/i18n.ts`; missing entries fall back
-to the control's Chinese or English label. Edit the bundled JSON and rebuild
-the frontend to update translations.
+to the control's Chinese or English label. Only overrides need a dictionary entry.
+The English pack starts empty because controls already provide the English text.
+Edit the bundled JSON and rebuild the frontend to update translations.
 
 Language packs apply only to fixed user-interface controls: labels, buttons,
 menus, dialog copy, placeholders and tooltips. Service/adaptor output, logs,

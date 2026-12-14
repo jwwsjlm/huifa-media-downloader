@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -41,18 +42,40 @@ fn task_record(db: &Connection, id: &str, state: &str, media: Option<&str>) -> R
     Ok(task)
 }
 
-fn index_download(db: &Connection, task: &Task) -> Result<()> {
+fn index_task(db: &Connection, task: &Task) -> Result<()> {
     let key = if task.kind == "assets" || task.kind == "media" && !task.conversion {
         crate::download_key(&task.url).ok()
     } else {
         None
     };
-    db.prepare_cached(
-        "INSERT INTO download_keys VALUES(?1,?2,?3)
-         ON CONFLICT(task_id) DO UPDATE SET kind=excluded.kind, key=excluded.key",
-    )?
-    .execute(params![task.id, task.kind, key])?;
+    // SQLite integers are signed. Equal-width big-endian bytes preserve all u64 priorities.
+    db.prepare_cached("INSERT OR REPLACE INTO task_index VALUES(?1,?2,?3,?4,?5,?6)")?
+        .execute(params![
+            task.id,
+            task.kind,
+            key,
+            task.status,
+            task.priority.to_be_bytes(),
+            task.is_reusable_download()
+        ])?;
     Ok(())
+}
+
+const MEDIA_BY_ID: &str = "SELECT id,task_id,record FROM media WHERE id=?1";
+const MEDIA_FOR_TASK: &str = "SELECT id,task_id,record FROM media WHERE task_id=?1";
+
+fn media_record(row: &rusqlite::Row<'_>) -> Result<Media> {
+    let mut media: Media = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+    // Older publications could replace the JSON without changing the SQLite primary key.
+    row.get_ref(0)?.as_str()?.clone_into(&mut media.id);
+    row.get_ref(1)?.as_str()?.clone_into(&mut media.task_id);
+    Ok(media)
+}
+
+fn read_media(db: &Connection, sql: &str, id: &str) -> Result<Option<Media>> {
+    let mut query = db.prepare_cached(sql)?;
+    let mut rows = query.query([id])?;
+    rows.next()?.map(media_record).transpose()
 }
 
 impl Database {
@@ -78,8 +101,11 @@ impl Database {
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS task_logs(seq INTEGER PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,timestamp TEXT NOT NULL,level TEXT NOT NULL,message TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS task_logs_by_task ON task_logs(task_id,seq);
-             CREATE TEMP TABLE download_keys(task_id TEXT PRIMARY KEY,kind TEXT NOT NULL,key TEXT) WITHOUT ROWID;
-             CREATE INDEX temp.download_keys_by_source ON download_keys(kind,key);",
+             CREATE TEMP TABLE task_index(task_id TEXT PRIMARY KEY,kind TEXT NOT NULL,key TEXT,
+                status TEXT NOT NULL,priority BLOB NOT NULL,reusable INTEGER NOT NULL) WITHOUT ROWID;
+             CREATE INDEX temp.by_source ON task_index(kind,key);
+             CREATE INDEX temp.by_status ON task_index(status);
+             CREATE INDEX temp.by_priority ON task_index(priority) WHERE status <> 'retained';",
         )?;
         Ok(Self {
             connection: Mutex::new(connection),
@@ -88,31 +114,77 @@ impl Database {
         })
     }
     pub fn tasks(&self) -> Result<Vec<Task>> {
-        Ok(self
-            .tasks_including_retained()?
-            .into_iter()
-            .filter(|task| task.status != "retained")
-            .collect())
+        self.visible_tasks(0, usize::MAX)
     }
     pub fn tasks_including_retained(&self) -> Result<Vec<Task>> {
+        self.task_rows(
+            "SELECT tasks.id,tasks.state,media.record FROM tasks
+            LEFT JOIN media ON media.task_id=tasks.id ORDER BY tasks.rowid DESC",
+            [],
+        )
+    }
+
+    fn task_rows(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<Task>> {
         let db = self.connection.lock().unwrap();
-        let mut query = db.prepare("SELECT tasks.id,tasks.state,media.record FROM tasks LEFT JOIN media ON media.task_id=tasks.id ORDER BY tasks.rowid DESC")?;
-        query
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .map(|r| {
-                #[cfg(test)]
-                self.task_reads
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let (id, state, media) = r?;
-                task_record(&db, &id, &state, media.as_deref())
-            })
-            .collect()
+        let mut query = db.prepare_cached(sql)?;
+        let mut rows = query.query(params)?;
+        let mut tasks = Vec::new();
+        while let Some(row) = rows.next()? {
+            #[cfg(test)]
+            self.task_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tasks.push(task_record(
+                &db,
+                row.get_ref(0)?.as_str()?,
+                row.get_ref(1)?.as_str()?,
+                row.get_ref(2)?.as_str_or_null()?,
+            )?);
+        }
+        Ok(tasks)
+    }
+
+    pub fn tasks_by_status(&self, statuses: &[&str]) -> Result<Vec<Task>> {
+        self.task_rows(
+            "SELECT tasks.id,tasks.state,media.record FROM task_index
+            JOIN tasks ON tasks.id=task_index.task_id LEFT JOIN media ON media.task_id=tasks.id
+            WHERE status IN (SELECT value FROM json_each(?1)) ORDER BY tasks.rowid DESC",
+            [serde_json::to_string(statuses)?],
+        )
+    }
+
+    // Bulk commands need to read each task again after stopping its runner.
+    pub fn task_ids_by_status(&self, statuses: &[&str]) -> Result<Vec<String>> {
+        let db = self.connection.lock().unwrap();
+        let mut query = db.prepare_cached(
+            "SELECT tasks.id FROM task_index JOIN tasks ON tasks.id=task_index.task_id
+             WHERE status IN (SELECT value FROM json_each(?1)) ORDER BY tasks.rowid DESC",
+        )?;
+        Ok(query
+            .query_map([serde_json::to_string(statuses)?], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn visible_tasks(&self, offset: usize, count: usize) -> Result<Vec<Task>> {
+        // Keep tasks as the outer loop so SQLite walks rowids backwards and stops
+        // at LIMIT. Starting from by_priority forces a sort of the entire history.
+        self.task_rows(
+            "SELECT tasks.id,tasks.state,media.record FROM tasks
+             CROSS JOIN task_index ON task_index.task_id=tasks.id LEFT JOIN media ON media.task_id=tasks.id
+             WHERE status <> 'retained' ORDER BY tasks.rowid DESC LIMIT ?1 OFFSET ?2",
+            [sql_count(count), sql_count(offset)],
+        )
+    }
+
+    pub fn next_priority(&self) -> Result<u64> {
+        let highest: Option<[u8; 8]> = self.connection.lock().unwrap().query_row(
+            "SELECT MAX(priority) FROM task_index WHERE status <> 'retained'",
+            [],
+            |row| row.get(0),
+        )?;
+        highest
+            .map_or(0, u64::from_be_bytes)
+            .checked_add(1)
+            .context("Queue priority limit reached")
     }
 
     pub fn restore_tasks(&self) -> Result<Vec<Task>> {
@@ -121,51 +193,44 @@ impl Database {
         let mut db = self.connection.lock().unwrap();
         let transaction = db.transaction()?;
         for task in &tasks {
-            index_download(&transaction, task)?;
+            index_task(&transaction, task)?;
         }
         transaction.commit()?;
         Ok(tasks)
     }
 
     pub fn download_candidate(&self, kind: &str, key: &str) -> Result<Option<Task>> {
-        let db = self.connection.lock().unwrap();
-        let mut query = db.prepare_cached(
-            "SELECT tasks.id,tasks.state,media.record FROM download_keys
-             JOIN tasks ON tasks.id=download_keys.task_id LEFT JOIN media ON media.task_id=tasks.id
-             WHERE download_keys.kind=?1 AND download_keys.key=?2 ORDER BY tasks.rowid DESC",
-        )?;
-        let mut rows = query.query(params![kind, key])?;
-        let mut newest = None;
-        while let Some(row) = rows.next()? {
-            #[cfg(test)]
-            self.task_reads
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let (id, state, media): (String, String, Option<String>) =
-                (row.get(0)?, row.get(1)?, row.get(2)?);
-            let task = task_record(&db, &id, &state, media.as_deref())?;
-            if kind == "assets" && task.status == "retained" {
-                continue;
-            }
-            if task.is_reusable_download() {
-                return Ok(Some(task));
-            }
-            if newest.is_none() {
-                newest = Some(task);
-            }
-        }
-        Ok(newest)
+        // Prefer the newest reusable row. Only decode the winning task and media.
+        Ok(self.task_rows(
+            "SELECT tasks.id,tasks.state,media.record FROM tasks LEFT JOIN media ON media.task_id=tasks.id
+             WHERE tasks.rowid = (
+                SELECT t.rowid FROM task_index i JOIN tasks t ON t.id=i.task_id
+                WHERE i.kind=?1 AND i.key=?2 AND (?1 <> 'assets' OR i.status <> 'retained')
+                ORDER BY i.reusable DESC, t.rowid DESC LIMIT 1
+             )", [kind, key],
+        )?.pop())
     }
 
     pub fn task(&self, id: &str) -> Result<Task> {
+        self.find_task(id)?.context("Task does not exist")
+    }
+    pub fn find_task(&self, id: &str) -> Result<Option<Task>> {
         #[cfg(test)]
         self.task_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let db = self.connection.lock().unwrap();
-        let (state, media): (String, Option<String>) = db
-            .query_row("SELECT tasks.state,media.record FROM tasks LEFT JOIN media ON media.task_id=tasks.id WHERE tasks.id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?)))
-            .optional()?
-            .context("Task does not exist")?;
-        task_record(&db, id, &state, media.as_deref())
+        let mut query = db.prepare_cached("SELECT tasks.state,media.record FROM tasks LEFT JOIN media ON media.task_id=tasks.id WHERE tasks.id=?1")?;
+        let mut rows = query.query([id])?;
+        rows.next()?
+            .map(|row| {
+                task_record(
+                    &db,
+                    id,
+                    row.get_ref(0)?.as_str()?,
+                    row.get_ref(1)?.as_str_or_null()?,
+                )
+            })
+            .transpose()
     }
     #[cfg(test)]
     pub(crate) fn task_read_count(&self) -> usize {
@@ -178,12 +243,18 @@ impl Database {
             "INSERT INTO tasks VALUES(?1,?2)",
             params![task.id, serde_json::to_string(task)?],
         )?;
-        index_download(&transaction, task)?;
+        index_task(&transaction, task)?;
         crate::task_logs::record_changes(&transaction, None, task)?;
         transaction.commit()?;
         Ok(())
     }
     pub fn save_task(&self, task: &Task) -> Result<()> {
+        self.store_task(task, false).map(drop)
+    }
+    pub fn save_runner_update(&self, task: &Task) -> Result<Value> {
+        Ok(self.store_task(task, true)?.public())
+    }
+    fn store_task<'a>(&self, task: &'a Task, runner: bool) -> Result<Cow<'a, Task>> {
         let mut db = self.connection.lock().unwrap();
         let transaction = db.transaction()?;
         let previous: Option<String> = transaction
@@ -192,6 +263,16 @@ impl Database {
             })
             .optional()?;
         let previous: Task = serde_json::from_str(&previous.context("Task does not exist")?)?;
+        // A stale stage change must not undo a promotion or a late preview.
+        // Explicit re-admission can still replace the whole record.
+        let mut saved = Cow::Borrowed(task);
+        if runner && task.priority != previous.priority {
+            saved.to_mut().priority = previous.priority;
+        }
+        if runner && task.thumbnail.is_none() && previous.thumbnail.is_some() {
+            saved.to_mut().thumbnail.clone_from(&previous.thumbnail);
+        }
+        let task = saved.as_ref();
         let changed = transaction.execute(
             "UPDATE tasks SET state=?2 WHERE id=?1",
             params![task.id, serde_json::to_string(task)?],
@@ -200,12 +281,14 @@ impl Database {
         if previous.url != task.url
             || previous.kind != task.kind
             || previous.conversion != task.conversion
+            || previous.priority != task.priority
+            || previous.status != task.status
         {
-            index_download(&transaction, task)?;
+            index_task(&transaction, task)?;
         }
         crate::task_logs::record_changes(&transaction, Some(&previous), task)?;
         transaction.commit()?;
-        Ok(())
+        Ok(saved)
     }
     pub fn append_task_log(&self, id: &str, entry: &crate::task_logs::Entry) -> Result<()> {
         let mut db = self.connection.lock().unwrap();
@@ -255,10 +338,10 @@ impl Database {
                 "UPDATE tasks SET state=?2 WHERE id=?1",
                 params![task.id, serde_json::to_string(&task)?],
             )?;
-            index_download(&transaction, &task)?;
+            index_task(&transaction, &task)?;
         } else {
             transaction.execute("DELETE FROM tasks WHERE id=?1", [&task.id])?;
-            transaction.execute("DELETE FROM download_keys WHERE task_id=?1", [&task.id])?;
+            transaction.execute("DELETE FROM task_index WHERE task_id=?1", [&task.id])?;
         }
         if delete_media {
             transaction.execute("DELETE FROM media WHERE task_id=?1", [&task.id])?;
@@ -268,30 +351,61 @@ impl Database {
     }
     pub fn media(&self) -> Result<Vec<Media>> {
         let db = self.connection.lock().unwrap();
-        let mut query = db.prepare("SELECT record FROM media ORDER BY rowid DESC")?;
-        query
-            .query_map([], |r| r.get::<_, String>(0))?
-            .map(|r| Ok(serde_json::from_str(&r?)?))
-            .collect()
+        let mut query =
+            db.prepare_cached("SELECT id,task_id,record FROM media ORDER BY rowid DESC")?;
+        let mut rows = query.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push(media_record(row)?);
+        }
+        Ok(result)
     }
     pub fn media_by_id(&self, id: &str) -> Result<Media> {
-        let record: Option<String> = self
-            .connection
-            .lock()
-            .unwrap()
-            .query_row("SELECT record FROM media WHERE id=?1", [id], |r| r.get(0))
-            .optional()?;
-        serde_json::from_str(&record.context("Media does not exist")?).map_err(Into::into)
+        self.find_media(id)?.context("Media does not exist")
+    }
+    pub fn find_media(&self, id: &str) -> Result<Option<Media>> {
+        read_media(&self.connection.lock().unwrap(), MEDIA_BY_ID, id)
+    }
+    pub fn media_page(&self, offset: usize, count: usize, search: &str) -> Result<Vec<Media>> {
+        // SQLite's built-in LOWER only folds ASCII. Preserve the existing Unicode and
+        // title/filename boundary semantics, stopping after the first extra match.
+        let search = search.to_lowercase();
+        let db = self.connection.lock().unwrap();
+        let mut query = db.prepare_cached(
+            "SELECT id,task_id,record FROM media ORDER BY rowid LIMIT ?1 OFFSET ?2",
+        )?;
+        let bounds = if search.is_empty() {
+            [sql_count(count), sql_count(offset)]
+        } else {
+            [-1, 0]
+        };
+        let mut rows = query.query(bounds)?;
+        let mut skip = if search.is_empty() { 0 } else { offset };
+        let mut page = Vec::new();
+        while page.len() < count
+            && let Some(row) = rows.next()?
+        {
+            let media = media_record(row)?;
+            if !search.is_empty()
+                && !format!("{} {}", media.title, media.filename)
+                    .to_lowercase()
+                    .contains(&search)
+            {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                page.push(media);
+            }
+        }
+        Ok(page)
     }
     pub fn append_media_asset(&self, id: &str, asset: PathBuf) -> Result<Media> {
         let mut db = self.connection.lock().unwrap();
         let transaction = db.transaction()?;
-        let record: Option<String> = transaction
-            .query_row("SELECT record FROM media WHERE id=?1", [id], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        let mut media: Media = serde_json::from_str(&record.context("Media does not exist")?)?;
+        let mut media =
+            read_media(&transaction, MEDIA_BY_ID, id)?.context("Media does not exist")?;
         media.assets.push(asset);
         transaction.execute(
             "UPDATE media SET record=?2 WHERE id=?1",
@@ -301,18 +415,7 @@ impl Database {
         Ok(media)
     }
     pub fn media_for_task(&self, id: &str) -> Result<Option<Media>> {
-        let record: Option<String> = self
-            .connection
-            .lock()
-            .unwrap()
-            .query_row("SELECT record FROM media WHERE task_id=?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        record
-            .map(|value| serde_json::from_str(&value))
-            .transpose()
-            .map_err(Into::into)
+        read_media(&self.connection.lock().unwrap(), MEDIA_FOR_TASK, id)
     }
     pub fn save_media_info(
         &self,
@@ -322,44 +425,30 @@ impl Database {
     ) -> Result<()> {
         let mut db = self.connection.lock().unwrap();
         let transaction = db.transaction()?;
-        let record: Option<(String, String)> = transaction
-            .query_row(
-                "SELECT id,record FROM media WHERE task_id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((media_id, record)) = record {
-            let mut media: Media = serde_json::from_str(&record)?;
-            if media.path == path {
-                media.media_info = Some(info.clone());
-                transaction.execute(
-                    "UPDATE media SET record=?2 WHERE id=?1",
-                    params![media_id, serde_json::to_string(&media)?],
-                )?;
-            }
+        if let Some(mut media) = read_media(&transaction, MEDIA_FOR_TASK, id)?
+            && media.path == path
+        {
+            media.media_info = Some(info.clone());
+            transaction.execute(
+                "UPDATE media SET record=?2 WHERE task_id=?1",
+                params![id, serde_json::to_string(&media)?],
+            )?;
         }
         transaction.commit()?;
         Ok(())
     }
     pub fn complete(&self, task: &Task, media: &Media) -> Result<Media> {
+        ensure!(task.id == media.task_id, "Media belongs to another task");
         let mut db = self.connection.lock().unwrap();
         let transaction = db.transaction()?;
         let mut media = media.clone();
         if task.media_info.is_some() {
             media.media_info = task.media_info.clone();
         }
-        if task.conversion {
-            let record: Option<String> = transaction
-                .query_row(
-                    "SELECT record FROM media WHERE task_id=?1",
-                    [&task.id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(record) = record {
-                let latest: Media = serde_json::from_str(&record)?;
-                media.id = latest.id;
+        if let Some(latest) = read_media(&transaction, MEDIA_FOR_TASK, &task.id)? {
+            // ON CONFLICT(task_id) replaces the JSON but retains the SQL primary key.
+            media.id = latest.id;
+            if task.conversion {
                 for asset in latest.assets {
                     if !media.assets.contains(&asset) {
                         media.assets.push(asset);
@@ -397,6 +486,7 @@ impl Database {
                         "UPDATE tasks SET state=?2 WHERE id=?1",
                         params![id, serde_json::to_string(&previous)?],
                     )?;
+                    index_task(&transaction, &previous)?;
                     crate::task_logs::record_changes(
                         &transaction,
                         Some(&serde_json::from_str::<Task>(&state)?),
@@ -435,9 +525,8 @@ impl Database {
             "UPDATE tasks SET state=?2 WHERE id=?1",
             params![task.id, serde_json::to_string(task)?],
         )?;
-        if updated != 0 {
-            index_download(&transaction, task)?;
-        }
+        ensure!(updated == 1, "Task does not exist");
+        index_task(&transaction, task)?;
         transaction.commit()?;
         Ok(media)
     }
@@ -517,9 +606,123 @@ impl Database {
     }
 }
 
+fn sql_count(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+        #[test]
+        fn republication_keeps_the_catalog_id_and_all_concurrent_conversion_assets(
+            conversion in any::<bool>(), size in any::<u64>(),
+            additions in prop::collection::vec(0u8..6, 1..14)
+        ) {
+            let db = Database::open(Path::new(":memory:")).unwrap();
+            let mut task = crate::tests::paused_task(Default::default());
+            db.insert_task(&task).unwrap();
+            let mut record = Media {
+                id: "original".into(), task_id: task.id.clone(), title: "Audit".into(),
+                filename: "video.mp4".into(), size: 1, duration: 1.0, path: "video.mp4".into(),
+                assets: vec![], media_info: None,
+            };
+            db.complete(&task, &record).unwrap();
+            let mut expected = Vec::new();
+            // Older ON CONFLICT writes could leave the JSON ID out of sync
+            // with the primary key. Every catalog read must agree immediately.
+            db.connection.lock().unwrap().execute(
+                "UPDATE media SET record=json_set(record,'$.id','stale','$.taskId','stale-owner') WHERE task_id=?1",
+                [&task.id],
+            ).unwrap();
+            prop_assert_eq!(db.media_by_id("original").unwrap().id, "original");
+            prop_assert_eq!(db.media_by_id("original").unwrap().task_id, task.id.clone());
+            prop_assert_eq!(db.media_for_task(&task.id).unwrap().unwrap().id, "original");
+            prop_assert_eq!(&db.media().unwrap()[0].id, "original");
+            prop_assert_eq!(&db.media_page(0, 1, "audit").unwrap()[0].id, "original");
+            for n in additions {
+                let path = PathBuf::from(format!("封面-{n}.jpg"));
+                db.append_media_asset(&record.id, path.clone()).unwrap();
+                if conversion && !expected.contains(&path) { expected.push(path); }
+            }
+            record.id = "replacement".into();
+            record.size = size;
+            task.conversion = conversion;
+            let committed = db.complete(&task, &record).unwrap();
+            prop_assert_eq!(&committed.id, "original");
+            prop_assert_eq!(&committed.assets, &expected);
+            prop_assert_eq!(committed.size, size);
+            let reloaded = db.media_by_id(&committed.id).unwrap();
+            prop_assert_eq!(reloaded.public(), committed.public());
+            prop_assert_eq!(&reloaded.assets, &expected);
+            prop_assert!(db.find_media("replacement").unwrap().is_none());
+            prop_assert_eq!(db.media().unwrap().len(), 1);
+            record.task_id = "unrelated".into();
+            prop_assert!(db.complete(&task, &record).is_err());
+            db.remove_task(&task, true).unwrap();
+            record.task_id = task.id.clone();
+            prop_assert!(db.complete(&task, &record).is_err());
+            prop_assert!(db.media().unwrap().is_empty());
+        }
+
+        #[test]
+        fn queue_indexes_match_replay_after_arbitrary_mutations(
+            ops in prop::collection::vec((0u8..6, 0usize..12, any::<u64>(), any::<bool>(), 0u8..3), 1..36)
+        ) {
+            let db = Database::open(Path::new(":memory:")).unwrap();
+            let statuses = ["queued","probing","downloading","processing","waiting_processing","paused","failed",
+                "cancelled","processing_failed","completed","retained"];
+            let mut model: Vec<Task> = Vec::new();
+            for (id, status, priority, assets, source) in ops {
+                let id = id.to_string();
+                let position = model.iter().position(|task| task.id == id);
+                if let Some(&status) = statuses.get(status) {
+                    let mut task = crate::tests::paused_task(Default::default());
+                    task.id = id;
+                    task.url = format!("https://example.test/{source}");
+                    task.priority = priority;
+                    task.kind = if assets { "assets" } else { "media" }.into();
+                    task.status = status.into();
+                    if let Some(index) = position {
+                        db.save_task(&task).unwrap();
+                        model[index] = task;
+                    } else {
+                        db.insert_task(&task).unwrap();
+                        model.insert(0, task);
+                    }
+                } else if let Some(index) = position {
+                    db.remove_task(&model.remove(index), true).unwrap();
+                }
+                let visible = model.iter().filter(|t| t.status != "retained");
+                prop_assert_eq!(db.next_priority().ok(), visible.clone().map(|t| t.priority).max().unwrap_or(0).checked_add(1));
+                let ids = |tasks: Vec<Task>| tasks.into_iter().map(|t| t.id).collect::<Vec<_>>();
+                let before = db.task_read_count();
+                prop_assert_eq!(ids(db.tasks().unwrap()), visible.clone().map(|t| t.id.clone()).collect::<Vec<_>>());
+                prop_assert_eq!(db.task_read_count() - before, visible.clone().count());
+                prop_assert_eq!(ids(db.visible_tasks(1, 3).unwrap()), visible.skip(1).take(3).map(|t| t.id.clone()).collect::<Vec<_>>());
+                prop_assert_eq!(ids(db.tasks_by_status(Task::PENDING).unwrap()), model.iter()
+                    .filter(|t| statuses[..5].contains(&t.status.as_str())).map(|t| t.id.clone()).collect::<Vec<_>>());
+                let before = db.task_read_count();
+                for filter in [Task::PENDING, &["paused"], &[]] {
+                    prop_assert_eq!(db.task_ids_by_status(filter).unwrap(), model.iter()
+                        .filter(|t| filter.contains(&t.status.as_str())).map(|t| t.id.clone()).collect::<Vec<_>>());
+                }
+                prop_assert_eq!(db.task_read_count(), before);
+                let url = format!("https://example.test/{source}");
+                let kind = if assets { "assets" } else { "media" };
+                let mut matching = model.iter().filter(|t| t.kind == kind && t.url == url && !(assets && t.status == "retained"));
+                let candidate = matching.clone().find(|t| statuses[..6].contains(&t.status.as_str())).or_else(|| matching.next());
+                let before = db.task_read_count();
+                let actual = db.download_candidate(kind, &crate::download_key(&url).unwrap()).unwrap();
+                prop_assert_eq!(actual.as_ref().map(|t| &t.id), candidate.map(|t| &t.id));
+                prop_assert!(db.task_read_count() - before <= 1);
+            }
+        }
+    }
+
     #[test]
     #[ignore = "isolated task lookup benchmark; run with --release --ignored --nocapture"]
     fn active_task_lookup_performance() -> Result<()> {
@@ -697,35 +900,6 @@ mod tests {
             !serde_json::to_string(&loaded.public())?
                 .contains(&temp.path().to_string_lossy().to_string())
         );
-        Ok(())
-    }
-    #[test]
-    fn conversion_publication_keeps_assets_added_after_its_read() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let db = Database::open(&temp.path().join("catalog.sqlite3"))?;
-        let mut task = crate::tests::paused_task(Default::default());
-        db.insert_task(&task)?;
-        let media = Media {
-            media_info: None,
-            id: "m".into(),
-            task_id: task.id.clone(),
-            title: "Audit".into(),
-            filename: "output.mp4".into(),
-            size: 1,
-            duration: 1.0,
-            path: temp.path().join("output.mp4"),
-            assets: vec![],
-        };
-        db.complete(&task, &media)?;
-        let mut stale = db.media_by_id("m")?;
-        let asset = temp.path().join("new-cover.jpg");
-        db.append_media_asset("m", asset.clone())?;
-        stale.size = 99;
-        task.conversion = true;
-        let published = db.complete(&task, &stale)?;
-        assert_eq!(published.size, 99);
-        assert_eq!(published.assets, vec![asset]);
-        assert_eq!(db.media_by_id("m")?.assets, published.assets);
         Ok(())
     }
     #[test]

@@ -362,7 +362,7 @@ impl CredentialStore {
                 "invalid legacy credential"
             );
             let plaintext = cipher.decrypt(
-                Nonce::from_slice(&bytes[HEADER.len()..HEADER.len() + 12]),
+                <&Nonce>::try_from(&bytes[HEADER.len()..HEADER.len() + 12])?,
                 Payload { msg: &bytes[HEADER.len() + 12..], aad: id.as_bytes() },
             ).map_err(|_| anyhow::anyhow!("Legacy credential migration failed; the original .credentials.key is required"))?;
             if id.starts_with("secret-") {
@@ -477,7 +477,7 @@ fn validate_id(id: &str) -> Result<()> {
 }
 
 fn secret_id(name: &str) -> String {
-    format!("secret-{:x}", Sha256::digest(name.as_bytes()))
+    format!("secret-{}", hex::encode(Sha256::digest(name.as_bytes())))
 }
 
 fn private_directory(path: &Path) -> Result<()> {
@@ -656,7 +656,7 @@ mod tests {
         let cipher = ChaCha20Poly1305::new((&key).into());
         let ciphertext = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                (&nonce).into(),
                 Payload {
                     msg: plaintext,
                     aad: id.as_bytes(),

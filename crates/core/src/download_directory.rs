@@ -140,11 +140,7 @@ mod tests {
     #[tokio::test]
     async fn saved_download_folder_preserves_legacy_files_and_publishes_new_assets() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let config = AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("old"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(temp.path(), "old");
         let app = App::open(config.clone()).await?;
         let old = app.download_directory();
         let old_file = old.join("old.mp4");
@@ -247,9 +243,8 @@ mod tests {
             )?;
         }
         let app = App::open(AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("old"),
             tool_dir: Some(tools),
+            ..crate::tests::test_config(temp.path(), "old")
         })
         .await?;
         let network = app.metadata.acquire_many(3).await?;
@@ -300,11 +295,7 @@ mod tests {
     #[tokio::test]
     async fn saved_folder_keeps_startup_available_when_media_roots_are_unavailable() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let config = AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("old"),
-            tool_dir: None,
-        };
+        let config = crate::tests::test_config(temp.path(), "old");
         let app = App::open(config.clone()).await?;
         let selected = temp.path().join("selected");
         std::fs::create_dir(&selected)?;
@@ -334,12 +325,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_or_failed_folder_saves_keep_the_previous_selection() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let app = App::open(AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("old"),
-            tool_dir: None,
-        })
-        .await?;
+        let app = App::open(crate::tests::test_config(temp.path(), "old")).await?;
         let old = app.download_directory();
         let file = temp.path().join("file.txt");
         std::fs::write(&file, b"not a folder")?;

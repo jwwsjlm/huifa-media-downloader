@@ -3,7 +3,7 @@
 The Rust web host serves the same React build as the desktop app on port 19491.
 Both `linux/amd64` and `linux/arm64` use their corresponding official standalone
 yt-dlp and QuickJS-NG binaries. FFmpeg and FFprobe use the pinned compatibility
-build from BtbN. These runtime downloads are verified against the SHA-256 values
+build from [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds). These runtime downloads are verified against the SHA-256 values
 in [`runtime-tool-lock.json`](../runtime-tool-lock.json). Chromium comes from
 Debian packages. Python application code is not used at runtime.
 

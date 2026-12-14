@@ -2,6 +2,12 @@ import { memo, useEffect, useId, useRef, useState, type ButtonHTMLAttributes, ty
 import type { Translate } from './i18n';
 
 const paths: Record<string, string> = {
+  left: 'M20 12H4m7-7-7 7 7 7',
+  link: 'M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.8 1.8M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.8-1.8',
+  stack: 'm12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5', clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2',
+  queue: 'M4 5h16M4 11h10M4 17h8m5-4 5 4-5 4z', activity: 'M2 12h5l3-9 4 18 3-9h5',
+  alert: 'M12 8v5m0 3h.01M10 4 2 18q-1 2 2 2h16q3 0 2-2L14 4q-2-3-4 0Z',
+  film: 'M3 4h18v16H3zM7 4v16m10-16v16M3 9h4m10 0h4M3 15h4m10 0h4m-11-6 5 3-5 3Z',
   download: 'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4', library: 'M4 3v18M8 3v18m4-18v18M17 3l4 17',
   settings: 'M4 7h16M4 17h16M8 4v6m8 4v6', info: 'M12 11v6m0-10h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0',
   folder: 'M3 7h6l2 2h10v11H3V7Zm0 0V4h7l2 3', plus: 'M12 5v14M5 12h14', close: 'm6 6 12 12M6 18 18 6',
@@ -32,8 +38,12 @@ export function Modal({ title, subtitle, children, footer, close, wide = false, 
     <div className="dialog-body">{children}</div><footer className="dialog-footer">{footer || <Button onClick={close}>{t('关闭', 'Close')}</Button>}</footer>
   </dialog>;
 }
-export const Thumbnail = memo(function Thumbnail({ url, large = false }: { url?: string; large?: boolean }) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [url]);
-  return <div className={`thumbnail ${large ? 'large' : ''}`}><Icon name="video" />{url && !failed && <img src={url} alt="" loading="lazy" onError={() => setFailed(true)} />}</div>;
+type ThumbnailProps = { url?: string; large?: boolean };
+export const Thumbnail = memo(function Thumbnail(props: ThumbnailProps) {
+  return <ThumbnailImage key={props.url} {...props} />;
 });
+function ThumbnailImage({ url, large = false }: ThumbnailProps) {
+  const [failed, setFailed] = useState(false);
+  if (large && (!url || failed)) return null;
+  return <div className={`thumbnail ${large ? 'large' : ''}`}><Icon name="video" />{url && !failed && <img src={url} alt="" loading="lazy" onError={() => setFailed(true)} />}</div>;
+}

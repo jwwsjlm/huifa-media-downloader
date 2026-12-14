@@ -29,6 +29,9 @@ mod task_add_tests;
 mod task_logs;
 mod thumbnail;
 mod tools;
+#[cfg(test)]
+#[path = "tests/transfers.rs"]
+mod transfer_tests;
 mod workflow;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -289,19 +292,7 @@ impl App {
                     .with_context(|| format!("Could not migrate saved task {}", task.id))?;
             }
             if task.is_pending() {
-                task.stage(
-                    if task.manifest.is_some() {
-                        "waiting_processing"
-                    } else {
-                        "queued"
-                    },
-                    if task.manifest.is_some() {
-                        "waiting_processing"
-                    } else {
-                        "queued"
-                    },
-                    None,
-                );
+                task.requeue();
                 app.save_task(&task)
                     .with_context(|| format!("Could not reset interrupted task {}", task.id))?;
                 app.schedule(&task.id)
@@ -360,8 +351,8 @@ impl App {
     }
     pub(crate) fn save_task(&self, task: &Task) -> Result<()> {
         let mut history = self.event_history.lock().unwrap();
-        self.db.save_task(task)?;
-        let _ = self.events.send(history.push("task.upsert", task.public()));
+        let saved = self.db.save_runner_update(task)?;
+        let _ = self.events.send(history.push("task.upsert", saved));
         Ok(())
     }
     pub(crate) fn set_stage(
@@ -851,47 +842,33 @@ impl App {
         self.emit("task.remove", json!({"id":id}));
         Ok(())
     }
-    async fn resume(&self, id: &str, retry: bool) -> Result<Value> {
-        let mut task = self.db.task(id)?;
+    fn resume(&self, id: &str, retry: bool) -> Result<Value> {
+        let task = self.db.task(id)?;
         if retry && task.is_pending() {
             return Ok(task.public());
         }
         ensure!(
             if retry {
-                matches!(
-                    task.status.as_str(),
-                    "failed" | "processing_failed" | "paused" | "cancelled"
-                )
+                task.is_stopped()
             } else {
                 matches!(task.status.as_str(), "paused" | "cancelled")
             },
             "Task cannot be resumed in its current state"
         );
+        self.requeue_stopped(task)
+    }
+    // Keep task_add_lock through the one write that publishes the new plan and stage.
+    fn requeue_stopped(&self, mut task: Task) -> Result<Value> {
         task.error = None;
-        task.stage(
-            if task.manifest.is_some() {
-                "waiting_processing"
-            } else {
-                "queued"
-            },
-            if task.manifest.is_some() {
-                "waiting_processing"
-            } else {
-                "queued"
-            },
-            None,
-        );
+        task.requeue();
         self.save_task(&task)?;
-        self.schedule(id)?;
+        self.schedule(&task.id)?;
         Ok(task.public())
     }
     async fn retry_current(&self, id: &str, overrides: Option<&Value>) -> Result<Value> {
         let mut task = self.db.task(id)?;
         ensure!(
-            matches!(
-                task.status.as_str(),
-                "failed" | "processing_failed" | "paused" | "cancelled"
-            ),
+            task.is_stopped(),
             "Only stopped tasks can use current settings"
         );
         ensure!(
@@ -933,12 +910,8 @@ impl App {
         task.steps.clear();
         task.step_index = None;
         task.completed_at = None;
-        task.error = None;
         task.warnings.clear();
-        task.stage("queued", "queued", None);
-        self.save_task(&task)?;
-        self.schedule(id)?;
-        Ok(task.public())
+        self.requeue_stopped(task)
     }
     pub async fn command(&self, command: &str, args: Value) -> Result<Value> {
         let _active = CommandGuard::begin(self)?;
@@ -959,7 +932,7 @@ impl App {
                 };
                 let mut value = {
                     let history = self.event_history.lock().unwrap();
-                    json!({"revision":history.revision,"version":env!("CARGO_PKG_VERSION"),"tasks":self.db.tasks()?.iter().map(Task::public).collect::<Vec<_>>(),"media":self.db.media()?.iter().map(model::Media::public).collect::<Vec<_>>(),"settings":self.public_settings()?})
+                    json!({"revision":history.revision,"epoch":history.epoch,"version":env!("CARGO_PKG_VERSION"),"tasks":self.db.tasks()?.iter().map(Task::public).collect::<Vec<_>>(),"media":self.db.media()?.iter().map(model::Media::public).collect::<Vec<_>>(),"settings":self.public_settings()?})
                 };
                 if include_tools {
                     value["tools"] = tools::check(self).await?;
@@ -970,7 +943,11 @@ impl App {
                 let since = args["since"]
                     .as_u64()
                     .context("since must be an unsigned revision")?;
-                Ok(self.event_history.lock().unwrap().sync(since))
+                Ok(self
+                    .event_history
+                    .lock()
+                    .unwrap()
+                    .sync_client(since, args.get("epoch")))
             }
             "tasks.add" => {
                 if let Some(plans) = args.get("plans") {
@@ -1058,7 +1035,6 @@ impl App {
             "tasks.resume" | "tasks.retry" => {
                 let _adding = self.task_add_lock.lock().await;
                 self.resume(required_id(&args)?, command == "tasks.retry")
-                    .await
             }
             "tasks.retryCurrent" => {
                 let _adding = self.task_add_lock.lock().await;
@@ -1068,15 +1044,6 @@ impl App {
             "tasks.prioritize" => {
                 let _adding = self.task_add_lock.lock().await;
                 let id = required_id(&args)?;
-                let priority = self
-                    .db
-                    .tasks()?
-                    .iter()
-                    .map(|task| task.priority)
-                    .max()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .context("Queue priority limit reached")?;
                 let mut queues = self.queued_slots.lock().unwrap();
                 let mut history = self.event_history.lock().unwrap();
                 let mut task = self.db.task(id)?;
@@ -1087,6 +1054,7 @@ impl App {
                     ) || task.stage == "waiting_live",
                     "Only waiting tasks can be prioritized"
                 );
+                let priority = self.db.next_priority()?;
                 task.priority = priority;
                 self.db.save_task(&task)?;
                 let public = task.public();
@@ -1120,19 +1088,15 @@ impl App {
             }
             "tasks.pauseAll" => {
                 let _adding = self.task_add_lock.lock().await;
-                for task in self.db.tasks()? {
-                    if task.is_pending() {
-                        self.stop_task(&task.id, "paused").await?;
-                    }
+                for id in self.db.task_ids_by_status(Task::PENDING)? {
+                    self.stop_task(&id, "paused").await?;
                 }
                 Ok(json!(true))
             }
             "tasks.resumeAll" => {
                 let _adding = self.task_add_lock.lock().await;
-                for task in self.db.tasks()? {
-                    if task.status == "paused" {
-                        self.resume(&task.id, false).await?;
-                    }
+                for id in self.db.task_ids_by_status(&["paused"])? {
+                    self.resume(&id, false)?;
                 }
                 Ok(json!(true))
             }
@@ -1378,12 +1342,7 @@ impl App {
                     assets
                         .into_iter()
                         .find(|p| match kind {
-                            "cover" | "originalCover" => {
-                                matches!(tools::mime(p), "image/png" | "image/jpeg" | "image/webp")
-                            }
-                            "thumbnail" => {
-                                matches!(tools::mime(p), "image/png" | "image/jpeg" | "image/webp")
-                            }
+                            "cover" | "originalCover" | "thumbnail" => tools::is_cover(p),
                             "description" => p.extension().is_some_and(|e| e == "txt"),
                             "info" => p.extension().is_some_and(|e| e == "json"),
                             "subtitle" => p.extension().is_some_and(|e| {
@@ -1634,26 +1593,12 @@ impl App {
             runtime.cancel.cancel();
             let _ = runtime.handle.await;
         }
-        for mut task in self.db.tasks()? {
-            if matches!(
-                task.status.as_str(),
-                "probing" | "downloading" | "processing"
-            ) {
-                task.stage(
-                    if task.manifest.is_some() {
-                        "waiting_processing"
-                    } else {
-                        "queued"
-                    },
-                    if task.manifest.is_some() {
-                        "waiting_processing"
-                    } else {
-                        "queued"
-                    },
-                    None,
-                );
-                self.save_task(&task)?;
-            }
+        for mut task in self
+            .db
+            .tasks_by_status(&["probing", "downloading", "processing"])?
+        {
+            task.requeue();
+            self.save_task(&task)?;
         }
         self.task_log_writer.finish()?;
         self.db.checkpoint()?;
@@ -1808,6 +1753,21 @@ mod tests {
             data_dir: root.join("data"),
             download_dir: root.join(output),
             tool_dir: None,
+        }
+    }
+
+    pub(crate) fn native_tools() -> PathBuf {
+        std::env::var_os("HUIFA_TEST_TOOLS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")
+            })
+    }
+
+    pub(crate) fn native_config(root: &std::path::Path, output: &str) -> AppConfig {
+        AppConfig {
+            tool_dir: Some(native_tools()),
+            ..test_config(root, output)
         }
     }
 
@@ -2632,6 +2592,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_publishes_one_complete_transition_before_the_runner_starts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::open(test_config(root.path(), "downloads")).await?;
+        for status in ["failed", "processing_failed", "paused", "cancelled"] {
+            for ready in [false, true] {
+                for command in ["tasks.retry", "tasks.compressRetryCpu", "tasks.resume"] {
+                    let mut task = paused_task(Default::default());
+                    task.status = status.into();
+                    task.priority = 17;
+                    task.error = Some("old error".into());
+                    task.options.encoder = "hevc_nvenc".into();
+                    task.compression = Some(model::CompressionOptions {
+                        encoder: task.options.encoder.clone(),
+                        ..Default::default()
+                    });
+                    task.manifest = ready.then(|| model::SourceManifest {
+                        version: 1,
+                        directory: root.path().to_owned(),
+                        files: vec![],
+                        metadata: Value::Null,
+                        duration: None,
+                        chapters: vec![],
+                        sponsor_segments: vec![],
+                        output_extension: "mp4".into(),
+                    });
+                    app.db.insert_task(&task)?;
+                    let mut events = app.events.subscribe();
+                    let result = app.command(command, json!({"id":task.id})).await;
+                    let saved = app.db.task(&task.id)?;
+                    if command == "tasks.resume" && status.ends_with("failed") {
+                        assert!(result.is_err());
+                        assert!(events.is_empty());
+                        assert_eq!(saved.public(), task.public());
+                        continue;
+                    }
+                    let expected = if ready {
+                        "waiting_processing"
+                    } else {
+                        "queued"
+                    };
+                    let encoder = if command == "tasks.compressRetryCpu" {
+                        "libx265"
+                    } else {
+                        "hevc_nvenc"
+                    };
+                    assert_eq!(saved.status, expected);
+                    assert_eq!(saved.stage, expected);
+                    assert_eq!(saved.priority, 17);
+                    assert!(saved.error.is_none());
+                    assert_eq!(saved.options.encoder, encoder);
+                    assert_eq!(saved.compression.as_ref().unwrap().encoder, encoder);
+                    let reply = result?;
+                    assert_eq!(reply, saved.public());
+                    // The current-thread runtime cannot poll a new runner until we yield.
+                    let event = events.try_recv()?;
+                    assert_eq!(event.kind, "task.upsert");
+                    assert_eq!(event.data, reply, "{status} {command} ready={ready}");
+                    assert!(events.is_empty());
+                }
+            }
+        }
+        app.shutdown().await
+    }
+
+    #[tokio::test]
     async fn deleting_old_task_waits_for_publication_and_preserves_replacement() -> Result<()> {
         let root = tempfile::tempdir()?;
         let app = App::open(crate::tests::test_config(root.path(), "downloads")).await?;
@@ -2931,37 +2956,41 @@ mod tests {
         std::fs::write(&old_path, b"existing video")?;
         task.output_path = Some(old_path.clone());
         app.db.insert_task(&task)?;
-        let mut custom = paused_task(Default::default());
-        custom.options.filename_template = "custom-%(id)s.%(ext)s".into();
-        app.db.insert_task(&custom)?;
+        let mut expected = vec![(task.id.clone(), "%(title)s.%(ext)s".to_owned())];
+        for prefix in ["", "custom-", "原标题 ", "%(id)s-", " ["] {
+            for template in [
+                "%(title)s.%(ext)s",
+                "%(id)s.%(ext)s",
+                "%(title)s [%(id)s].%(ext)s",
+            ] {
+                let template = format!("{prefix}{template}");
+                if template == task.options.filename_template {
+                    continue;
+                }
+                let mut custom = paused_task(Default::default());
+                custom.options.filename_template = template.clone();
+                app.db.insert_task(&custom)?;
+                expected.push((custom.id, template));
+            }
+        }
         app.shutdown().await?;
         drop(app);
-        let app = App::open(config.clone()).await?;
-        let settings = app.db.settings()?;
-        assert_eq!(
-            settings["downloadOptions"]["filenameTemplate"],
-            "%(title)s.%(ext)s"
-        );
-        assert_eq!(settings["downloadOptions"]["quality"], "720p");
-        assert_eq!(settings["uiLanguage"], "en-US");
-        assert_eq!(
-            app.db.task(&task.id)?.options.filename_template,
-            "%(title)s.%(ext)s"
-        );
-        assert_eq!(app.db.task(&task.id)?.output_path.as_ref(), Some(&old_path));
-        assert_eq!(
-            app.db.task(&custom.id)?.options.filename_template,
-            custom.options.filename_template
-        );
-        assert_eq!(std::fs::read(&old_path)?, b"existing video");
-        app.shutdown().await?;
-        drop(app);
-        let app = App::open(config).await?;
-        assert_eq!(
-            app.db.settings()?["downloadOptions"]["filenameTemplate"],
-            "%(title)s.%(ext)s"
-        );
-        app.shutdown().await?;
+        for _ in 0..2 {
+            let app = App::open(config.clone()).await?;
+            let settings = app.db.settings()?;
+            assert_eq!(
+                settings["downloadOptions"]["filenameTemplate"],
+                "%(title)s.%(ext)s"
+            );
+            assert_eq!(settings["downloadOptions"]["quality"], "720p");
+            assert_eq!(settings["uiLanguage"], "en-US");
+            for (id, template) in &expected {
+                assert_eq!(&app.db.task(id)?.options.filename_template, template);
+            }
+            assert_eq!(app.db.task(&task.id)?.output_path.as_ref(), Some(&old_path));
+            assert_eq!(std::fs::read(&old_path)?, b"existing video");
+            app.shutdown().await?;
+        }
         Ok(())
     }
 
@@ -3120,35 +3149,40 @@ mod tests {
                 "Restart lost a runtime snapshot"
             );
         }
-        let mut unsafe_task = saved.clone();
-        unsafe_task.tools.insert("ffmpeg".into(), source("ffmpeg"));
-        ensure!(
-            app.task_tool(&unsafe_task, "ffmpeg").await.is_err(),
-            "A mutable runtime path was accepted"
-        );
-        let cached = &saved.tools["ffmpeg"];
-        #[cfg(windows)]
-        #[allow(clippy::permissions_set_readonly_false)]
-        {
-            let mut permissions = std::fs::metadata(cached)?.permissions();
-            permissions.set_readonly(false);
-            std::fs::set_permissions(cached, permissions)?;
+        for name in names {
+            let mut unsafe_task = saved.clone();
+            unsafe_task.tools.insert(name.into(), source(name));
+            ensure!(
+                app.task_tool(&unsafe_task, name).await.is_err(),
+                "A mutable runtime path was accepted for {name}"
+            );
+            let cached = &saved.tools[name];
+            #[cfg(windows)]
+            #[allow(clippy::permissions_set_readonly_false)]
+            {
+                let mut permissions = std::fs::metadata(cached)?.permissions();
+                permissions.set_readonly(false);
+                std::fs::set_permissions(cached, permissions)?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(cached, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let original = std::fs::metadata(cached)?;
+            std::fs::write(cached, vec![b'X'; original.len() as usize])?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(cached)?
+                .set_times(std::fs::FileTimes::new().set_modified(original.modified()?))?;
+            ensure!(
+                app.task_tool(&saved, name).await.is_err(),
+                "Changed {name} bytes with the same size and modification time were accepted"
+            );
+            assert_eq!(app.task_tool(&new, name).await?, new.tools[name]);
+            std::fs::write(cached, format!("{name}:version-one"))?;
+            assert_eq!(app.task_tool(&saved, name).await?, old.tools[name]);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(cached, std::fs::Permissions::from_mode(0o700))?;
-        }
-        let original = std::fs::metadata(cached)?;
-        std::fs::write(cached, vec![b'X'; original.len() as usize])?;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(cached)?
-            .set_times(std::fs::FileTimes::new().set_modified(original.modified()?))?;
-        ensure!(
-            app.task_tool(&saved, "ffmpeg").await.is_err(),
-            "Changed frozen runtime bytes with the same size and modification time were accepted"
-        );
 
         let missing = paused_task(HashMap::new());
         app.db.insert_task(&missing)?;
@@ -3321,6 +3355,51 @@ mod queue_tests {
     }
 
     #[tokio::test]
+    async fn promotions_follow_the_visible_unsigned_maximum_without_loading_history() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let app = App::open(tests::test_config(root.path(), "downloads")).await?;
+        let target = tests::paused_task(Default::default());
+        app.db.insert_task(&target)?;
+        let mut other = tests::paused_task(Default::default());
+        other.priority = u64::MAX;
+        other.status = "retained".into();
+        app.db.insert_task(&other)?;
+        for priority in [0, 255, 65_535, i64::MAX as u64, u64::MAX - 1] {
+            let mut task = tests::paused_task(Default::default());
+            task.priority = priority;
+            app.db.insert_task(&task)?;
+            let reads = app.db.task_read_count();
+            let result = app
+                .command("tasks.prioritize", json!({"id":target.id}))
+                .await?;
+            assert_eq!(result["priority"], priority + 1);
+            assert_eq!(
+                app.db.task_read_count() - reads,
+                1,
+                "only the promoted task is needed"
+            );
+            app.db.remove_task(&task, true)?;
+        }
+        assert!(
+            app.command("tasks.prioritize", json!({"id":target.id}))
+                .await
+                .is_err()
+        );
+        assert_eq!(app.db.task(&target.id)?.priority, u64::MAX);
+        app.db.remove_task(&target, true)?;
+        other.status = "paused".into();
+        other.priority = 0;
+        app.db.save_task(&other)?;
+        assert_eq!(
+            app.command("tasks.prioritize", json!({"id":other.id}))
+                .await?["priority"],
+            1
+        );
+        app.shutdown().await
+    }
+
+    #[tokio::test]
     async fn queue_admission_respects_fifo_after_any_promotion_and_cancellation() -> Result<()> {
         use futures_util::{StreamExt, stream::FuturesUnordered};
 
@@ -3396,17 +3475,16 @@ mod queue_tests {
             .insert_task(&tests::paused_task(Default::default()))?;
         let promote = {
             let _queues = app.queued_slots.lock().unwrap();
-            let reads_before = app.db.task_read_count();
             let promote = tokio::spawn({
                 let app = app.clone();
                 let args = json!({"id":task.id});
                 async move { app.command("tasks.prioritize", args).await }
             });
             let start = std::time::Instant::now();
-            while app.db.task_read_count() < reads_before + 2 {
+            while app.task_add_lock.try_lock().is_ok() {
                 ensure!(
                     start.elapsed() < Duration::from_secs(5),
-                    "Prioritization did not read the queue"
+                    "Prioritization did not acquire the admission lock"
                 );
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -3434,6 +3512,35 @@ mod queue_tests {
                 .metadata["id"],
             "saved-source"
         );
+        app.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn a_late_runner_save_cannot_undo_a_promotion_or_publish_stale_priority() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = App::open(tests::test_config(root.path(), "output")).await?;
+        let mut changes = app.subscribe();
+        for status in ["queued", "waiting_processing", "paused"] {
+            let mut stale = tests::paused_task(Default::default());
+            stale.stage(status, status, None);
+            app.db.insert_task(&stale)?;
+            for stage in ["probing", "downloading", "processing"] {
+                let promoted = app
+                    .command("tasks.prioritize", json!({"id":stale.id}))
+                    .await?;
+                assert_eq!(changes.try_recv()?.data, promoted);
+                stale.stage(stage, stage, None);
+                app.save_task(&stale)?;
+                let saved = app.db.task(&stale.id)?;
+                assert_eq!(saved.status, stage);
+                assert_eq!(saved.priority, promoted["priority"].as_u64().unwrap());
+                assert_eq!(changes.try_recv()?.data, saved.public());
+                assert_eq!(app.db.next_priority()?, saved.priority + 1);
+                stale.stage(status, status, None);
+                app.save_task(&stale)?;
+                assert_eq!(changes.try_recv()?.data["priority"], promoted["priority"]);
+            }
+        }
         app.shutdown().await
     }
 

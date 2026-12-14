@@ -325,7 +325,7 @@ pub(crate) fn append(db: &Connection, id: &str, entry: &Entry) -> Result<()> {
             SELECT seq FROM task_logs WHERE task_id=?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2
         )",
     )?
-    .execute(params![id, LIMIT + 1])?;
+    .execute(params![id, i64::try_from(LIMIT + 1)?])?;
     Ok(())
 }
 

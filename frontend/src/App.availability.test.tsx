@@ -30,7 +30,7 @@ function library(count = 1): Snapshot {
   return result;
 }
 function RecordedResult() {
-  const { state } = useApp(); const task = state.tasks['task-0']; const media = state.media['media-0'];
+  const { state } = useApp(); const task = state.tasks.get('task-0')!; const media = state.media['media-0'];
   return <output aria-label="Recorded result">{JSON.stringify({ status: task?.status, progress: task?.progress, size: task?.size, mediaSize: media?.size, error: task?.error })}</output>;
 }
 beforeEach(() => {

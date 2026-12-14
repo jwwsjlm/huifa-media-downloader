@@ -515,15 +515,6 @@ fn release_source(name: &str, channel: &str, version: &str) -> Result<(&'static 
         ("yt-dlp", "stable") => "yt-dlp/yt-dlp",
         ("yt-dlp", "nightly") => "yt-dlp/yt-dlp-nightly-builds",
         ("yt-dlp", _) => bail!("Unknown yt-dlp channel; choose stable or nightly"),
-        ("ffmpeg" | "ffprobe", "stable") if version.is_empty() => {
-            if cfg!(target_os = "macos") {
-                "shaka-project/static-ffmpeg-binaries"
-            } else if cfg!(all(windows, target_arch = "aarch64")) {
-                "tordona/ffmpeg-win-arm64"
-            } else {
-                "BtbN/FFmpeg-Builds"
-            }
-        }
         ("deno", "stable") => "denoland/deno",
         ("qjs", "stable") => "quickjs-ng/quickjs",
         ("ffmpeg" | "ffprobe" | "deno" | "qjs", _) => {
@@ -542,9 +533,6 @@ fn release_source(name: &str, channel: &str, version: &str) -> Result<(&'static 
         )
     } else if !version.is_empty() {
         ("https://api.github.com/repos", format!("tags/{version}"))
-    } else if repository == "tordona/ffmpeg-win-arm64" {
-        // shortcut: latest includes mutable nightlies; bump this stable tag with the next ARM64 tool update.
-        ("https://api.github.com/repos", "tags/9.0.2".into())
     } else {
         ("https://api.github.com/repos", "latest".into())
     };
@@ -583,9 +571,12 @@ fn ffmpeg_mode(app: &App, args: &Value) -> Result<String> {
     Ok(mode.into())
 }
 
+const FFMPEG_BUILDS: &str = "FFmpeg-Builds/FFmpeg-Builds";
+const LEGACY_BUILDS: &str = "BtbN/FFmpeg-Builds";
+
 fn ffmpeg_repository(platform: &str) -> Result<&'static str> {
     Ok(match platform {
-        "windows-x86_64" | "linux-x86_64" | "linux-aarch64" => "BtbN/FFmpeg-Builds",
+        "windows-x86_64" | "linux-x86_64" | "linux-aarch64" => FFMPEG_BUILDS,
         "windows-aarch64" => "tordona/ffmpeg-win-arm64",
         "darwin-x86_64" | "darwin-aarch64" => "shaka-project/static-ffmpeg-binaries",
         _ => bail!("Unsupported runtime platform or architecture: {platform}"),
@@ -750,14 +741,9 @@ async fn ffmpeg_release(
     } else {
         format!("tags/{version}")
     };
-    let api_repository = if repository == "BtbN/FFmpeg-Builds" {
-        "FFmpeg-Builds/FFmpeg-Builds"
-    } else {
-        repository
-    };
     let response = runtime_release_request(
         client,
-        &format!("https://api.github.com/repos/{api_repository}/releases/{release}"),
+        &format!("https://api.github.com/repos/{repository}/releases/{release}"),
     )
     .send()
     .await
@@ -1177,12 +1163,12 @@ fn release_asset_url(
             .context("Runtime download URL is missing")?,
     )?;
     // GitHub retained the old URLs when the FFmpeg build repository moved.
-    let repository = if repository == "BtbN/FFmpeg-Builds"
-        && url.path().starts_with("/FFmpeg-Builds/FFmpeg-Builds/")
-    {
-        "FFmpeg-Builds/FFmpeg-Builds"
-    } else {
-        repository
+    let repository = match repository {
+        LEGACY_BUILDS | FFMPEG_BUILDS if url.path().starts_with("/BtbN/FFmpeg-Builds/") => {
+            LEGACY_BUILDS
+        }
+        LEGACY_BUILDS | FFMPEG_BUILDS => FFMPEG_BUILDS,
+        other => other,
     };
     anyhow::ensure!(
         url.scheme() == "https"
@@ -1499,12 +1485,24 @@ async fn update_inner(
         if tool == "yt-dlp" {
             let fixture = temporary.path().join("compatibility.json");
             std::fs::write(&fixture, br#"{"id":"compatibility","title":"Compatibility","extractor":"generic","webpage_url":"https://example.invalid/compatibility.mp4","url":"https://example.invalid/compatibility.mp4","ext":"mp4","format_id":"compatibility","protocol":"https","vcodec":"avc1","acodec":"mp4a.40.2"}"#)?;
-            crate::process::run(&path, &[
-                "--ignore-config".into(), "--no-plugin-dirs".into(), "--no-cache-dir".into(),
-                "--no-js-runtimes".into(), "--encoding".into(), "utf-8".into(),
-                "--simulate".into(), "--skip-download".into(), "--progress-template".into(), "download:%(progress)j".into(),
-                "--print".into(), "after_move:%(filepath)j".into(), "--load-info-json".into(), fixture.to_string_lossy().into_owned(),
-            ], Some(temporary.path()), &app.shutdown_token, None).await.context("This yt-dlp version is incompatible with required application options; choose a newer release")?;
+            let mut args = vec![
+                "--ignore-config".into(),
+                "--no-plugin-dirs".into(),
+                "--no-cache-dir".into(),
+                "--no-js-runtimes".into(),
+                "--encoding".into(),
+                "utf-8".into(),
+                "--simulate".into(),
+                "--skip-download".into(),
+                "--progress-template".into(),
+                "download:%(progress)j".into(),
+                "--print".into(),
+                "after_move:%(filepath)j".into(),
+                "--load-info-json".into(),
+                fixture.to_string_lossy().into_owned(),
+            ];
+            args.extend(crate::download::NATIVE_TRANSFER_ARGS.map(String::from));
+            crate::process::run(&path, &args, Some(temporary.path()), &app.shutdown_token, None).await.context("This yt-dlp version is incompatible with required application options; choose a newer release")?;
             std::fs::remove_file(fixture)?;
         }
     }
@@ -2020,6 +2018,10 @@ pub(crate) async fn check(app: &App) -> Result<Value> {
     Ok(json!(tools))
 }
 
+pub(crate) fn is_cover(path: &Path) -> bool {
+    matches!(mime(path), "image/png" | "image/jpeg" | "image/webp")
+}
+
 pub(crate) fn mime(path: &Path) -> &'static str {
     match path
         .extension()
@@ -2170,26 +2172,26 @@ mod tests {
 
     #[test]
     fn ffmpeg_release_assets_accept_the_transferred_repository_for_the_exact_tag() {
-        let name = "ffmpeg-master-latest-linux64-gpl.tar.xz";
-        let release = |repository, tag| json!({"tag_name":"latest","assets":[{"name":name,"browser_download_url":format!("https://github.com/{repository}/releases/download/{tag}/{name}")} ]});
-        let expected = "BtbN/FFmpeg-Builds";
-        for repository in [expected, "FFmpeg-Builds/FFmpeg-Builds"] {
-            assert!(
-                release_asset_url(&release(repository, "latest"), expected, name, false).is_ok()
-            );
-            assert!(
-                release_asset_url(&release(repository, "other"), expected, name, false).is_err()
-            );
+        for platform in ["linux-x86_64", "linux-aarch64", "windows-x86_64"] {
+            let expected = ffmpeg_repository(platform).unwrap();
+            assert_eq!(expected, "FFmpeg-Builds/FFmpeg-Builds");
+            let name = asset_name("ffmpeg", platform).unwrap();
+            for tag in ["latest", "autobuild-2026-02-28-12-59", "v7.1.3"] {
+                for repository in [expected, LEGACY_BUILDS, "other/FFmpeg-Builds"] {
+                    for actual in [tag, "other"] {
+                        let url = format!(
+                            "https://github.com/{repository}/releases/download/{actual}/{name}"
+                        );
+                        let release = json!({"tag_name":tag,"assets":[{"name":name,"browser_download_url":url}]});
+                        assert_eq!(
+                            release_asset_url(&release, expected, name, false).is_ok(),
+                            actual == tag && !repository.starts_with("other/"),
+                            "{url}"
+                        );
+                    }
+                }
+            }
         }
-        assert!(
-            release_asset_url(
-                &release("other/FFmpeg-Builds", "latest"),
-                expected,
-                name,
-                false
-            )
-            .is_err()
-        );
     }
 
     #[tokio::test]
@@ -2400,12 +2402,7 @@ mod tests {
     #[ignore = "downloads official yt-dlp and JavaScript runtimes into an isolated temporary directory"]
     async fn real_upstream_runtime_updates() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")),
-        })
-        .await?;
+        let app = App::open(crate::tests::native_config(root.path(), "output")).await?;
         let frozen = app.freeze_tools().await?;
         let javascript = if resolve(&app, "deno").is_ok() {
             "deno"
@@ -2770,12 +2767,7 @@ mod tests {
     #[ignore = "downloads verified official FFmpeg compatibility archive and queries official release metadata"]
     async fn real_ffmpeg_modes_install_a_verified_pair_and_preserve_frozen_tasks() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let app = App::open(crate::AppConfig {
-            data_dir: root.path().join("data"),
-            download_dir: root.path().join("output"),
-            tool_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")),
-        })
-        .await?;
+        let app = App::open(crate::tests::native_config(root.path(), "output")).await?;
         let previous = app.freeze_tools().await?;
         let value = update(&app, &json!({"name":"ffmpeg","mode":"compatibility"})).await?;
         let ffmpeg = value

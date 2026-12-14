@@ -118,8 +118,6 @@ pub fn http_router(app: Arc<App>, config: StreamableHttpServerConfig) -> Router 
     router_at(app, config, "/mcp")
 }
 fn router_at(app: Arc<App>, config: StreamableHttpServerConfig, path: &str) -> Router {
-    // Tauri enables reqwest's provider-free TLS; use the core's existing ring backend.
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let stop = config.cancellation_token.clone();
     let sessions = Arc::new(LocalSessionManager::default());
     let shutdown_sessions = sessions.clone();
@@ -540,18 +538,11 @@ impl Handler {
                 .map(|_| json!({"id":args["id"],"choice":args["choice"],"accepted":true})),
             "get_download" => self
                 .app
-                .research_tasks()?
-                .into_iter()
-                .find(|t| t["id"] == args["id"])
-                .context("Download task not found"),
-            "list_downloads" => {
-                let tasks = self.app.research_tasks()?;
-                let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-                let limit = args["limit"].as_u64().unwrap_or(20) as usize;
-                Ok(
-                    json!({"tasks":tasks.iter().skip(offset).take(limit).collect::<Vec<_>>(),"nextOffset":if offset+limit<tasks.len(){Some(offset+limit)}else{None}}),
-                )
-            }
+                .research_download(args["id"].as_str().context("Download task not found")?),
+            "list_downloads" => self.app.research_downloads(
+                args["offset"].as_u64().unwrap_or(0) as usize,
+                args["limit"].as_u64().unwrap_or(20) as usize,
+            ),
             _ => self.app.research(name, args, cancel).await,
         }
     }

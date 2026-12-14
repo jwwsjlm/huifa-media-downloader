@@ -1,6 +1,5 @@
 use anyhow::{Result, ensure};
 use axum::http::{HeaderMap, StatusCode, header};
-use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -163,8 +162,8 @@ fn digest(value: &[u8]) -> [u8; 32] {
 
 pub fn random_token() -> String {
     let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    getrandom::fill(&mut bytes).expect("OS randomness unavailable");
+    hex::encode(bytes)
 }
 
 #[cfg(test)]

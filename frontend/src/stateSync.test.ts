@@ -14,7 +14,7 @@ function harness(immediateConnection = true, shouldPoll = () => true) {
   const subscribe = vi.fn(async (received: typeof listener, connected: typeof connection): Promise<() => void> => { listener = received; connection = connected; if (immediateConnection) connected(true); return unlisten; });
   const start = () => startStateSync({
     host: { command: command as never, subscribe }, dispatch: action => { actions.push(action); state = reducer(state, action); },
-    getTask: id => state.tasks[id], shouldPoll, onSnapshot: vi.fn(), onEvent, onError,
+    getTask: id => state.tasks.get(id), shouldPoll, onSnapshot: vi.fn(), onEvent, onError,
   });
   return { start, command, snapshot, actions, onError, onEvent, unlisten, subscribe, state: () => state,
     emit: (event: CoreEvent) => listener(event), connect: (connected: boolean) => connection(connected) };
@@ -25,26 +25,77 @@ beforeEach(() => vi.useFakeTimers());
 afterEach(() => { stop?.(); stop = undefined; vi.useRealTimers(); });
 
 describe('live state synchronization', () => {
+  it('backs off repeated sync errors and resumes immediately when the network returns', async () => {
+    const test = harness(); stop = test.start().dispose; await settle();
+    const live = test.command.getMockImplementation()!;
+    test.command.mockClear().mockRejectedValue(new Error('offline'));
+    test.connect(false);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(test.onError).toHaveBeenCalledTimes(1);
+    expect(test.command.mock.calls.length).toBeGreaterThanOrEqual(4);
+    expect(test.command.mock.calls.length).toBeLessThanOrEqual(7);
+    const count = test.command.mock.calls.length;
+    test.command.mockImplementation(live);
+    window.dispatchEvent(new Event('online')); await settle();
+    expect(test.command).toHaveBeenCalledTimes(count + 1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(test.command).toHaveBeenCalledTimes(count + 2);
+    stop(); stop = undefined;
+    window.dispatchEvent(new Event('online')); await settle();
+    expect(test.command).toHaveBeenCalledTimes(count + 2);
+  });
+
+  it.each([0, 100, 101, 201])('does not keep replaying a stale frame at revision %i after a successful resync', async revision => {
+    const test = harness(true, () => false);
+    const current = { ...test.snapshot, epoch: 'current' };
+    const stalled = deferred<unknown>();
+    test.command.mockImplementation(async (name, args) => {
+      if (test.command.mock.calls.length > 8) return stalled.promise;
+      return name === 'snapshot' ? current : { reset: false, revision: (args as { since: number }).since, events: [] };
+    });
+    stop = test.start().dispose; await settle();
+    test.emit({ kind: 'task.remove', epoch: 'obsolete', revision, data: 'a' });
+    await settle();
+    expect(test.command.mock.calls.length).toBeLessThanOrEqual(5);
+    expect(test.state().taskIds).toEqual(['a', 'b']);
+    test.emit({ kind: 'task.remove', epoch: 'current', revision: 101, data: 'b' });
+    expect(test.state().taskIds).toEqual(['a']);
+  });
+  it.each([0, 99, 100, 101, 200])('resets on a different history even when revision %i looks old or consecutive', async revision => {
+    const test = harness();
+    const old = { ...test.snapshot, epoch: 'first' };
+    const current = { ...old, epoch: 'second', revision, tasks: [old.tasks[1]] };
+    test.command.mockResolvedValueOnce(old);
+    stop = test.start().dispose; await settle();
+    test.command.mockResolvedValueOnce({ reset: true, events: [], revision }).mockResolvedValueOnce(current);
+    test.emit({ kind: 'task.remove', epoch: 'second', revision, data: 'b' });
+    await settle();
+    expect(test.state().taskIds).toEqual(['b']);
+    expect(test.command.mock.calls.slice(-3).map(([name, args]) => [name, args])).toEqual([
+      ['state.sync', { since: 100, epoch: 'first' }], ['snapshot', { includeTools: false }], ['state.sync', { since: revision, epoch: 'second' }],
+    ]);
+    expect(test.onEvent).not.toHaveBeenCalled();
+  });
   it('coalesces full and partial progress without delaying status, error or deletion', async () => {
     const test = harness(); stop = test.start().dispose; await settle(); test.actions.length = 0;
     const previous = test.state();
-    test.emit({ kind: 'task.upsert', data: JSON.parse(JSON.stringify({ ...previous.tasks.a, progress: 2 })) });
+    test.emit({ kind: 'task.upsert', data: JSON.parse(JSON.stringify({ ...previous.tasks.get('a')!, progress: 2 })) });
     for (let index = 3; index <= 60; index++) test.emit({ kind: 'task.upsert', data: { id: 'a', progress: index, speed: index } });
     expect(test.actions).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(PROGRESS_INTERVAL_MS - 1); expect(test.state()).toBe(previous);
     await vi.advanceTimersByTimeAsync(1);
     expect(test.actions.map(action => action.type)).toEqual(['tasks.progress']);
-    expect(test.state().tasks.a.progress).toBe(60); expect(test.state().tasks.b).toBe(previous.tasks.b);
+    expect(test.state().tasks.get('a')!.progress).toBe(60); expect(test.state().tasks.get('b')!).toBe(previous.tasks.get('b')!);
     expect(test.state().taskIds).toBe(previous.taskIds); expect(test.state().view).toBe(previous.view);
-    expect(test.state().taskChangeVersion).toBe(previous.taskChangeVersion);
+    expect(test.state().taskListVersion).toBe(previous.taskListVersion);
     test.actions.length = 0;
     test.emit({ kind: 'task.upsert', data: { id: 'a', progress: 70 } });
     test.emit({ kind: 'task.upsert', data: { id: 'a', status: 'failed', error: 'disk full' } });
     expect(test.actions.map(action => action.type)).toEqual(['tasks.progress', 'event']);
-    expect(test.state().tasks.a).toMatchObject({ status: 'failed', error: 'disk full', progress: 70 });
+    expect(test.state().tasks.get('a')!).toMatchObject({ status: 'failed', error: 'disk full', progress: 70 });
     expect(test.state().pendingTaskCount).toBe(1);
-    test.emit({ kind: 'task.remove', data: 'a' }); expect(test.state().tasks.a).toBeUndefined();
-    await vi.advanceTimersByTimeAsync(PROGRESS_INTERVAL_MS); expect(test.state().tasks.a).toBeUndefined();
+    test.emit({ kind: 'task.remove', data: 'a' }); expect(test.state().tasks.get('a')!).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(PROGRESS_INTERVAL_MS); expect(test.state().tasks.get('a')!).toBeUndefined();
   });
 
   it('polls deltas without rebuilding unchanged task objects and repairs a lost event once', async () => {
@@ -61,9 +112,9 @@ describe('live state synchronization', () => {
       { kind: 'task.upsert', revision: 102, data: { id: 'a', status: 'completed', progress: 100 } },
     ] });
     await settle();
-    expect(test.state().tasks.a.status).toBe('completed'); expect(test.onEvent).toHaveBeenCalledTimes(2);
+    expect(test.state().tasks.get('a')!.status).toBe('completed'); expect(test.onEvent).toHaveBeenCalledTimes(2);
     test.emit({ kind: 'task.upsert', revision: 101, data: { id: 'a', status: 'downloading' } });
-    expect(test.state().tasks.a.status).toBe('completed'); expect(test.onEvent).toHaveBeenCalledTimes(2);
+    expect(test.state().tasks.get('a')!.status).toBe('completed'); expect(test.onEvent).toHaveBeenCalledTimes(2);
     expect(test.command.mock.calls.at(-1)).toEqual(['state.sync', { since: 100 }, expect.objectContaining({ timeoutMs: 10000 })]);
   });
 
@@ -72,10 +123,10 @@ describe('live state synchronization', () => {
     const restarted: Snapshot = { ...test.snapshot, revision: 500, tasks: [{ ...test.snapshot.tasks[0], status: 'paused' }] };
     test.command.mockResolvedValueOnce({ revision: 499, reset: true, events: [] }).mockResolvedValueOnce(restarted);
     await vi.advanceTimersByTimeAsync(2000);
-    expect(test.state().tasks.a.status).toBe('paused'); expect(test.state().taskIds).toEqual(['a']);
+    expect(test.state().tasks.get('a')!.status).toBe('paused'); expect(test.state().taskIds).toEqual(['a']);
     test.command.mockResolvedValueOnce({ ...restarted, revision: 501, tasks: [{ ...restarted.tasks[0], status: 'completed' }] });
     test.connect(false); test.connect(true); await settle();
-    expect(test.state().tasks.a.status).toBe('completed');
+    expect(test.state().tasks.get('a')!.status).toBe('completed');
     expect(test.command.mock.calls.map(call => call[0])).toEqual(['snapshot', 'state.sync', 'state.sync', 'snapshot', 'state.sync', 'snapshot', 'state.sync']);
   });
 
@@ -93,7 +144,7 @@ describe('live state synchronization', () => {
     expect(test.subscribe).toHaveBeenCalledTimes(1); expect(test.onError).toHaveBeenCalledTimes(1);
     test.command.mockResolvedValueOnce({ revision: 101, reset: false, events: [{ kind: 'task.remove', revision: 101, data: 'a' }] });
     await vi.advanceTimersByTimeAsync(2000);
-    expect(test.state().tasks.a).toBeUndefined(); expect(test.subscribe).toHaveBeenCalledTimes(2);
+    expect(test.state().tasks.get('a')!).toBeUndefined(); expect(test.subscribe).toHaveBeenCalledTimes(2);
     test.snapshot.revision = 101; test.snapshot.tasks = test.snapshot.tasks.filter(task => task.id !== 'a');
     await vi.advanceTimersByTimeAsync(2000);
     expect(test.subscribe).toHaveBeenCalledTimes(3); expect(test.state().connected).toBe(true);
@@ -118,7 +169,7 @@ describe('live state synchronization', () => {
     });
     test.emit({ kind: 'task.upsert', revision: 102, data: { id: 'a', progress: 60 } }); await settle();
     expect(test.command.mock.calls.map(call => call[0])).toEqual(['snapshot', 'state.sync', 'state.sync', 'snapshot', 'state.sync']);
-    expect(test.state().tasks.a).toMatchObject({ status: 'paused', progress: 80 });
+    expect(test.state().tasks.get('a')!).toMatchObject({ status: 'paused', progress: 80 });
   });
 
   it.each(['count', 'bytes'])('bounds event %s during a hung snapshot and refreshes again after overflow', async limit => {
@@ -130,8 +181,8 @@ describe('live state synchronization', () => {
     else test.emit({ kind: 'settings.updated', revision: 101, data: { large: 'x'.repeat(MAX_BUFFERED_EVENT_BYTES / 2) } });
     expect(test.command).toHaveBeenCalledTimes(1); expect(test.state().loaded).toBe(false);
     first.resolve(test.snapshot); await settle();
-    expect(test.command.mock.calls.filter(call => call[0] === 'snapshot')).toHaveLength(2); expect(test.state().tasks.a.status).toBe('completed');
-    expect(test.state().tasks.a.progress).toBe(100); expect(test.onError).not.toHaveBeenCalled();
+    expect(test.command.mock.calls.filter(call => call[0] === 'snapshot')).toHaveLength(2); expect(test.state().tasks.get('a')!.status).toBe('completed');
+    expect(test.state().tasks.get('a')!.progress).toBe(100); expect(test.onError).not.toHaveBeenCalled();
   });
 
   it.each(['task.remove', 'settings.updated'])('keeps %s buffered across a timed-out caller and reused native snapshot', async kind => {
@@ -143,7 +194,7 @@ describe('live state synchronization', () => {
     test.emit(event); timedOut.reject(new DOMException('Request timed out.', 'TimeoutError')); await settle();
     await vi.advanceTimersByTimeAsync(2000);
     native.resolve(test.snapshot); await settle();
-    if (kind === 'task.remove') expect(test.state().tasks.a).toBeUndefined();
+    if (kind === 'task.remove') expect(test.state().tasks.get('a')!).toBeUndefined();
     else expect(test.state().settings.uiLanguage).toBe('zh-CN');
     expect(test.command.mock.calls.at(-1)).toEqual(['state.sync', { since: 101 }, expect.objectContaining({ timeoutMs: 10000 })]);
     const calls = test.command.mock.calls.length; await vi.advanceTimersByTimeAsync(4000); expect(test.command).toHaveBeenCalledTimes(calls);
@@ -159,7 +210,7 @@ describe('live state synchronization', () => {
     test.emit({ kind: 'settings.updated', revision: 101, data: { large: 'x'.repeat(MAX_BUFFERED_EVENT_BYTES / 2) } });
     timedOut.reject(new DOMException('Request timed out.', 'TimeoutError')); await settle();
     native.resolve(test.snapshot); await settle();
-    expect(test.state().tasks.a).toBeUndefined();
+    expect(test.state().tasks.get('a')!).toBeUndefined();
     expect(test.command.mock.calls.map(call => call[0])).toEqual(['snapshot', 'snapshot', 'state.sync']);
   });
 
@@ -169,7 +220,7 @@ describe('live state synchronization', () => {
       ...test.snapshot, revision: 10, tasks: [{ ...test.snapshot.tasks[0], status: 'paused' }],
     });
     test.emit({ kind: 'task.upsert', revision: 102, data: { id: 'a', status: 'completed' } }); await settle();
-    expect(test.state().tasks.a.status).toBe('paused');
+    expect(test.state().tasks.get('a')!.status).toBe('paused');
     expect(test.command.mock.calls.map(call => call[0])).toEqual(['snapshot', 'state.sync', 'state.sync', 'snapshot', 'state.sync']);
   });
 
@@ -180,7 +231,7 @@ describe('live state synchronization', () => {
     test.emit({ kind: 'task.remove', revision: 101, data: 'a' });
     test.emit({ kind: 'settings.updated', revision: 102, data: { uiLanguage: 'zh-CN' } });
     pending.resolve(test.snapshot); await refresh;
-    expect(test.state().tasks.a).toBeUndefined(); expect(test.state().settings.uiLanguage).toBe('zh-CN');
+    expect(test.state().tasks.get('a')!).toBeUndefined(); expect(test.state().settings.uiLanguage).toBe('zh-CN');
     expect(test.command.mock.calls.at(-1)).toEqual(['state.sync', { since: 102 }, expect.objectContaining({ timeoutMs: 10000 })]);
   });
 

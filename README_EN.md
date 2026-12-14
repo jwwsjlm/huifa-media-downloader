@@ -114,7 +114,7 @@ See the [MCP guide](docs/MCP.md) for tools, authentication and limits.
 | [Docker](docker/README.md) | Released images, deployment, storage and upgrades |
 | [Development](docs/DEVELOPMENT.md) | Build dependencies, checks and releases |
 
-With Node.js 24, Rust stable and your platform's Tauri dependencies installed:
+Builds and CI use Node.js 26 LTS, stable Rust and the Tauri build dependencies for the target platform. Run these commands from the repository root.
 
 ```sh
 npm ci --prefix frontend

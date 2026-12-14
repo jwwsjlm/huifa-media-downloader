@@ -194,15 +194,7 @@ async fn new_download_admission_performance() -> Result<()> {
     };
     ensure!(!cfg!(debug_assertions), "Run the benchmark with --release");
     let root = tempfile::tempdir()?;
-    let mut config = crate::tests::test_config(root.path(), "downloads");
-    config.tool_dir = Some(
-        std::env::var_os("HUIFA_TEST_TOOLS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")
-            }),
-    );
-    let app = App::open(config).await?;
+    let app = App::open(crate::tests::native_config(root.path(), "downloads")).await?;
     let _metadata = app.metadata.clone().acquire_many_owned(3).await?;
     app.freeze_tools().await?;
     let count = 240;
@@ -335,6 +327,19 @@ fn available_tools(value: &Value) -> bool {
 }
 
 #[cfg(windows)]
+fn write_report(name: &str, report: &Value) -> Result<PathBuf> {
+    let directory = std::env::var_os("HUIFA_PERF_OUTPUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../output/performance-20261020")
+        });
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(name);
+    std::fs::write(&path, serde_json::to_vec_pretty(report)?)?;
+    Ok(path)
+}
+
+#[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires HUIFA_GPU_CONCURRENCY=1 and an eligible NVIDIA Windows host"]
 async fn real_gpu_jobs_overlap_and_release_processing_resources() -> Result<()> {
@@ -343,18 +348,7 @@ async fn real_gpu_jobs_overlap_and_release_processing_resources() -> Result<()> 
         return Ok(());
     }
     let root = tempfile::tempdir()?;
-    let app = App::open(AppConfig {
-        data_dir: root.path().join("data"),
-        download_dir: root.path().join("downloads"),
-        tool_dir: Some(
-            std::env::var_os("HUIFA_TEST_TOOLS")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")
-                }),
-        ),
-    })
-    .await?;
+    let app = App::open(crate::tests::native_config(root.path(), "downloads")).await?;
     let token = CancellationToken::new();
     let source = app.download_directory().join("parallel-source-one.mkv");
     let args: Vec<String> = [
@@ -496,14 +490,8 @@ async fn real_gpu_jobs_overlap_and_release_processing_resources() -> Result<()> 
     });
     app.shutdown().await?;
     ensure!(source_unchanged, "Parallel GPU changed an input");
-    let record = json!({"platform":"windows","profile":"debug","tasks":2,"encoder":"hevc_nvenc","source":"40s 3840x2160 30fps 8bit SDR H264, video only","elapsed_ms":elapsed.as_millis(),"maximum_continuous_overlap_ms":maximum_overlap.as_millis(),"source_unchanged":source_unchanged,"output_bytes":outputs.iter().map(|media|media.size).collect::<Vec<_>>(),"all_owned_children_exited":app_cycle_windows::children()?.is_empty(),"samples":samples});
-    let output =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../output/performance-20261020");
-    std::fs::create_dir_all(&output)?;
-    std::fs::write(
-        output.join("gpu-concurrency.json"),
-        serde_json::to_vec_pretty(&record)?,
-    )?;
+    let record = json!({"platform":"windows","profile":if cfg!(debug_assertions){"debug"}else{"release"},"tasks":2,"encoder":"hevc_nvenc","source":"40s 3840x2160 30fps 8bit SDR H264, video only","elapsed_ms":elapsed.as_millis(),"maximum_continuous_overlap_ms":maximum_overlap.as_millis(),"source_unchanged":source_unchanged,"output_bytes":outputs.iter().map(|media|media.size).collect::<Vec<_>>(),"all_owned_children_exited":app_cycle_windows::children()?.is_empty(),"samples":samples});
+    write_report("gpu-concurrency.json", &record)?;
     ensure!(
         maximum_overlap >= Duration::from_millis(500),
         "GPU encodes did not overlap for 500 ms; check free RAM/VRAM and admission results"
@@ -559,18 +547,7 @@ async fn real_gpu_compression_overlaps_source_audit_and_cancels() -> Result<()> 
         Ok(value.as_array().cloned().unwrap_or_else(|| vec![value]))
     }
     let root = tempfile::tempdir()?;
-    let app = App::open(AppConfig {
-        data_dir: root.path().join("data"),
-        download_dir: root.path().join("downloads"),
-        tool_dir: Some(
-            std::env::var_os("HUIFA_TEST_TOOLS")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")
-                }),
-        ),
-    })
-    .await?;
+    let app = App::open(crate::tests::native_config(root.path(), "downloads")).await?;
     app.command("settings.save", json!({"settings":{"analysisThreads":2}}))
         .await?;
     let source = app.download_directory().join("audit-complete-source.mkv");
@@ -699,9 +676,7 @@ async fn real_gpu_compression_overlaps_source_audit_and_cancels() -> Result<()> 
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            let observations = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../output/performance-20261020/gpu-source-audit-observation-{index}.json"));
-            std::fs::create_dir_all(observations.parent().unwrap())?;
-            std::fs::write(&observations, serde_json::to_vec_pretty(&json!({"maximum_continuous_overlap_ms":maximum_overlap.as_millis(),"samples":samples,"command_queries":queries}))?)?;
+            write_report(&format!("gpu-source-audit-observation-{index}.json"), &json!({"maximum_continuous_overlap_ms":maximum_overlap.as_millis(),"samples":samples,"command_queries":queries}))?;
             ensure!(maximum_overlap >= Duration::from_millis(500), "Source audit did not overlap actual GPU encoding for 500 ms");
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !app.runners.lock().unwrap().is_empty() || !app_cycle_windows::children()?.is_empty() {
@@ -735,14 +710,9 @@ async fn real_gpu_compression_overlaps_source_audit_and_cancels() -> Result<()> 
         app_cycle_windows::children()?.is_empty(),
         "GPU acceptance left owned children after shutdown"
     );
-    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../output/performance-20261020/gpu-source-audit.json");
-    std::fs::create_dir_all(output.parent().unwrap())?;
-    std::fs::write(
-        &output,
-        serde_json::to_vec_pretty(
-            &json!({"platform":"windows","profile":if cfg!(debug_assertions){"debug"}else{"release"},"source":"120s 3840x2160 SDR VP9, video only","analysis_threads":2,"target_fraction":0.7,"source_sha256":source_hash.0,"source_bytes":source_hash.1,"results":results}),
-        )?,
+    let output = write_report(
+        "gpu-source-audit.json",
+        &json!({"platform":"windows","profile":if cfg!(debug_assertions){"debug"}else{"release"},"source":"120s 3840x2160 SDR VP9, video only","analysis_threads":2,"target_fraction":0.7,"source_sha256":source_hash.0,"source_bytes":source_hash.1,"results":results}),
     )?;
     println!("GPU source audit acceptance: {}", output.display());
     Ok(())
@@ -815,9 +785,7 @@ async fn performance_audit_baseline() -> Result<()> {
         !cfg!(debug_assertions),
         "Run the performance audit with --release"
     );
-    let tool_directory = std::env::var_os("HUIFA_TEST_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools"))
+    let tool_directory = crate::tests::native_tools()
         .canonicalize()
         .context("Install local runtime tools before the opt-in performance audit")?;
     let mut runtime_sizes = serde_json::Map::new();
@@ -956,70 +924,42 @@ async fn performance_audit_baseline() -> Result<()> {
 #[cfg(windows)]
 pub(super) mod app_cycle_windows {
     use super::*;
-    use std::ffi::c_void;
     use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{GetCurrentProcess, GetProcessHandleCount},
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::{GetCurrentProcess, GetProcessHandleCount},
+        },
     };
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct Memory {
-        cb: u32,
-        faults: u32,
-        peak_working_set: usize,
-        working_set: usize,
-        peak_paged: usize,
-        paged: usize,
-        peak_nonpaged: usize,
-        nonpaged: usize,
-        pagefile: usize,
-        peak_pagefile: usize,
-        private: usize,
-    }
-    #[repr(C)]
-    struct ProcessEntry {
-        size: u32,
-        usage: u32,
-        id: u32,
-        heap: usize,
-        module: u32,
-        threads: u32,
-        parent: u32,
-        priority: i32,
-        flags: u32,
-        name: [u16; 260],
-    }
-    #[link(name = "psapi")]
-    unsafe extern "system" {
-        fn GetProcessMemoryInfo(process: *mut c_void, counters: *mut Memory, size: u32) -> i32;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> *mut c_void;
-        fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry) -> i32;
-        fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry) -> i32;
-    }
 
     pub(super) fn processes() -> Result<Vec<(u32, u32, String, u32)>> {
         unsafe {
-            let list = CreateToolhelp32Snapshot(2, 0);
-            ensure!(list as isize != -1, "Cannot enumerate process fixtures");
-            let mut entry: ProcessEntry = std::mem::zeroed();
-            entry.size = std::mem::size_of::<ProcessEntry>() as u32;
+            let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            ensure!(
+                list != INVALID_HANDLE_VALUE,
+                "Cannot enumerate process fixtures"
+            );
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
             let mut processes = Vec::new();
             if Process32FirstW(list, &mut entry) != 0 {
                 loop {
                     let length = entry
-                        .name
+                        .szExeFile
                         .iter()
                         .position(|character| *character == 0)
-                        .unwrap_or(entry.name.len());
+                        .unwrap_or(entry.szExeFile.len());
                     processes.push((
-                        entry.id,
-                        entry.parent,
-                        String::from_utf16_lossy(&entry.name[..length]),
-                        entry.threads,
+                        entry.th32ProcessID,
+                        entry.th32ParentProcessID,
+                        String::from_utf16_lossy(&entry.szExeFile[..length]),
+                        entry.cntThreads,
                     ));
                     if Process32NextW(list, &mut entry) == 0 {
                         break;
@@ -1045,18 +985,14 @@ pub(super) mod app_cycle_windows {
     }
 
     pub(crate) fn snapshot() -> Result<Value> {
-        let mut memory = Memory {
-            cb: std::mem::size_of::<Memory>() as u32,
+        let mut memory = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
             ..Default::default()
         };
         let mut handles = 0;
         unsafe {
             ensure!(
-                GetProcessMemoryInfo(
-                    GetCurrentProcess(),
-                    &mut memory,
-                    std::mem::size_of::<Memory>() as u32
-                ) != 0,
+                GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut memory).cast(), memory.cb) != 0,
                 "Cannot measure process memory"
             );
             ensure!(
@@ -1069,7 +1005,7 @@ pub(super) mod app_cycle_windows {
             .find(|(id, _, _, _)| *id == std::process::id())
             .map(|(_, _, _, threads)| threads);
         Ok(
-            json!({"private_bytes":memory.private,"working_set_bytes":memory.working_set,"handles":handles,"threads":threads}),
+            json!({"private_bytes":memory.PrivateUsage,"working_set_bytes":memory.WorkingSetSize,"handles":handles,"threads":threads}),
         )
     }
 }
@@ -1083,17 +1019,8 @@ async fn app_resource_cycles() -> Result<()> {
     if std::env::var("HUIFA_APP_RESOURCE_CYCLES").as_deref() != Ok("1") {
         return Ok(());
     }
-    let directory = std::env::var_os("HUIFA_TEST_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools"))
-        .canonicalize()?;
     let root = tempfile::tempdir()?;
-    let app = App::open(AppConfig {
-        data_dir: root.path().join("data"),
-        download_dir: root.path().join("downloads"),
-        tool_dir: Some(directory),
-    })
-    .await?;
+    let app = App::open(crate::tests::native_config(root.path(), "downloads")).await?;
     app.command("settings.save", json!({"settings":{"analysisThreads":2}}))
         .await?;
     let source = app.download_directory().join("resource-cycle-source.mkv");
@@ -1350,10 +1277,7 @@ async fn app_resource_cycles() -> Result<()> {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let after_shutdown = app_cycle_windows::snapshot()?;
     let report = json!({"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"profile":if cfg!(debug_assertions){"debug"}else{"release"},"scope":"real App CPU compression of one fixed 320x180/8fps/2sec H.264 source; no network/GPU/desktop; completed outputs, cancelled workspaces and task logs deleted each round; bounded event history is retained and measured","history_preheat":"after six real warmup cycles, emit the actual completed task payload 2048 times once to warm the bounded history; no history is cleared during measurement","warmup_rounds":warmup_rounds,"measured_rounds":30,"analysis_threads":2,"source_sha256":source_hash,"source_bytes":source_bytes,"completed_total":completed_count,"cancelled_total":cancelled_count,"retried_total":retry_count,"baseline":baseline,"final":final_sample,"after_shutdown_and_drop":after_shutdown,"warmup":warmup,"samples":samples,"all_owned_children_exited":true,"all_resource_permits_reusable":true,"catalog_records_after_every_round":{"tasks":1,"media":1}});
-    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../output/performance-20261020/app-resource-cycles.json");
-    std::fs::create_dir_all(output.parent().unwrap())?;
-    std::fs::write(&output, serde_json::to_vec_pretty(&report)?)?;
+    let output = write_report("app-resource-cycles.json", &report)?;
     println!("App resource cycles: {}", output.display());
     Ok(())
 }

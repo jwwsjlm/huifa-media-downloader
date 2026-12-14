@@ -1185,10 +1185,7 @@ pub(crate) async fn retry_cpu(app: &App, id: &str) -> Result<Value> {
     let _adding = app.task_add_lock.lock().await;
     let mut task = app.db.task(id)?;
     ensure!(
-        matches!(
-            task.status.as_str(),
-            "failed" | "processing_failed" | "paused" | "cancelled"
-        ),
+        task.is_stopped(),
         "Only stopped compression tasks can be retried on CPU"
     );
     ensure!(
@@ -1205,10 +1202,7 @@ pub(crate) async fn retry_cpu(app: &App, id: &str) -> Result<Value> {
     );
     options.encoder = "libx265".into();
     task.options.encoder = "libx265".into();
-    task.error = None;
-    app.save_task(&task)?;
-    drop(_adding);
-    app.resume(id, true).await
+    app.requeue_stopped(task)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3019,6 +3013,8 @@ fn main() {{
                 "--crate-name",
                 "compression_probe_fixture",
                 "--edition=2024",
+                // Exclude compiler debug symbols from the repeatedly verified fixture.
+                "-Cstrip=symbols",
             ])
             .arg(&shim)
             .arg("-o")

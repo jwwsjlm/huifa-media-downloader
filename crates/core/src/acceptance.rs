@@ -19,6 +19,7 @@ struct LocalServer {
     url: String,
     stop: CancellationToken,
     requests: Arc<Mutex<Vec<String>>>,
+    delayed_preview: Arc<tokio::sync::Notify>,
     handle: tokio::task::JoinHandle<()>,
 }
 impl LocalServer {
@@ -29,6 +30,8 @@ impl LocalServer {
         let shutdown = stop.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let requested = requests.clone();
+        let delayed_preview = Arc::new(tokio::sync::Notify::new());
+        let gate = delayed_preview.clone();
         let handle = tokio::spawn(async move {
             loop {
                 let accepted =
@@ -38,6 +41,7 @@ impl LocalServer {
                 };
                 let root = root.clone();
                 let requested = requested.clone();
+                let gate = gate.clone();
                 tokio::spawn(async move {
                     let mut bytes = vec![0; 16384];
                     let Ok(Ok(size)) =
@@ -53,6 +57,9 @@ impl LocalServer {
                     let path = url.split('?').next().unwrap_or("").trim_start_matches('/');
                     if path.contains("..") || path.contains('\\') {
                         return;
+                    }
+                    if path == "delayed-preview.png" {
+                        tokio::select! { _=gate.notified()=>{}, _=tokio::time::sleep(Duration::from_secs(12))=>return }
                     }
                     if path == "generic.mp4"
                         && !request.lines().any(|line| {
@@ -76,6 +83,10 @@ impl LocalServer {
                     };
                     let mime = if path.ends_with(".mpd") {
                         "application/dash+xml"
+                    } else if path.ends_with(".m3u8") {
+                        "application/vnd.apple.mpegurl"
+                    } else if path.ends_with(".ts") {
+                        "video/mp2t"
                     } else if path.ends_with(".html") {
                         "text/html"
                     } else {
@@ -97,6 +108,7 @@ impl LocalServer {
             url,
             stop,
             requests,
+            delayed_preview,
             handle,
         })
     }
@@ -106,17 +118,8 @@ impl LocalServer {
     }
 }
 
-fn tool_directory() -> PathBuf {
-    std::env::var_os("HUIFA_TEST_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools"))
-}
 fn config(root: &Path) -> AppConfig {
-    AppConfig {
-        data_dir: root.join("data"),
-        download_dir: root.join("output"),
-        tool_dir: Some(tool_directory()),
-    }
+    crate::tests::native_config(root, "output")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -908,6 +911,8 @@ async fn real_transfer_uses_resolved_metadata_without_reextracting_webpage() -> 
         task.options.write_thumbnail = false;
         task.options.write_info_json = false;
         task.options.format_id = "resolved".into();
+        // Huifa accepts binary unit suffixes that yt-dlp rejects verbatim.
+        task.options.rate_limit = "1.5MiB".into();
         app.db.insert_task(&task)?;
         let info = json!({
             "id": "resolved-fixture",
@@ -1316,7 +1321,7 @@ async fn fixture(app: &App, root: &Path) -> Result<()> {
     .await?;
     Ok(())
 }
-async fn wait_for(app: &App, ids: &[String], states: &[&str]) -> Result<Vec<Task>> {
+pub(crate) async fn wait_for(app: &App, ids: &[String], states: &[&str]) -> Result<Vec<Task>> {
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let tasks = ids
@@ -1351,6 +1356,124 @@ async fn wait_for(app: &App, ids: &[String], states: &[&str]) -> Result<Vec<Task
                 .collect::<Vec<_>>()
         )
     })?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires native yt-dlp and FFmpeg; local HLS with a missing middle segment"]
+async fn real_hls_missing_fragment_never_publishes_truncated_video_and_retry_recovers() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let app = App::open(config(root.path())).await?;
+    let fixtures = root.path().join("fixtures");
+    std::fs::create_dir(&fixtures)?;
+    let args = [
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x90:rate=12:duration=4",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "1",
+        "-preset",
+        "ultrafast",
+        "-g",
+        "12",
+        "-sc_threshold",
+        "0",
+        "-hls_time",
+        "1",
+        "-hls_list_size",
+        "0",
+        "movie.m3u8",
+    ]
+    .map(str::to_string);
+    crate::process::run(
+        &app.tool("ffmpeg")?,
+        &args,
+        Some(&fixtures),
+        &CancellationToken::new(),
+        None,
+    )
+    .await?;
+    let segment = fixtures.join("movie1.ts");
+    let delayed = root.path().join("later.ts");
+    std::fs::rename(&segment, &delayed)?;
+    let server = LocalServer::start(fixtures).await?;
+    let mut notices = app.subscribe();
+    let params = json!({"urls":[format!("{}/movie.m3u8",server.url)],
+        "options":{"writeThumbnail":false,"writeInfoJson":false,"encoder":"copy","fragmentConcurrent":4}});
+    let ids: Vec<String> = serde_json::from_value(app.command("tasks.add", params).await?)?;
+    let failed = wait_for(&app, &ids, &["failed", "completed", "processing_failed"]).await?;
+    let task = &failed[0];
+    ensure!(
+        task.status == "failed"
+            && task.output_path.is_none()
+            && app.db.media_for_task(&task.id)?.is_none(),
+        "An incomplete playlist must fail before processing: {:?}",
+        task.public()
+    );
+    ensure!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|url| url == "/movie1.ts")
+    );
+    let mut notified = false;
+    while let Ok(event) = notices.try_recv() {
+        if event.data["stage"] == "downloading_tool_fragment_1_10" {
+            notified = true;
+            ensure!(event.data["eta"].is_null() && event.data["speed"].is_null());
+        }
+    }
+    ensure!(
+        notified,
+        "Missing the downloader's own fragment retry state"
+    );
+    let error = task.error.as_deref().unwrap_or_default();
+    ensure!(
+        error.to_lowercase().contains("fragment"),
+        "Missing actionable fragment error: {error}"
+    );
+    std::fs::rename(delayed, segment)?;
+    app.command("tasks.retry", json!({"id":task.id})).await?;
+    let done = wait_for(&app, &ids, &["completed"]).await?;
+    let result = done[0]
+        .output_path
+        .as_ref()
+        .context("Missing saved HLS movie")?;
+    let args = [
+        "-v",
+        "error",
+        "-count_frames",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=nb_read_frames",
+        "-of",
+        "csv=p=0",
+        &result.to_string_lossy(),
+    ]
+    .map(str::to_string);
+    let probe = crate::process::run(
+        &app.tool("ffprobe")?,
+        &args,
+        None,
+        &CancellationToken::new(),
+        None,
+    )
+    .await?;
+    ensure!(
+        probe.stdout.trim() == "48",
+        "Unexpected decoded frame count: {:?}",
+        probe.stdout
+    );
+    app.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1501,6 +1624,66 @@ async fn real_filename_conflict_confirmation_rename_and_successful_cache_cleanup
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires installed native yt-dlp, FFmpeg and FFprobe; run cargo test --release -p huifa-core -- --ignored"]
+async fn real_delayed_thumbnail_does_not_hold_back_video_and_survives_progress() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let fixtures = root.path().join("fixtures");
+    std::fs::create_dir_all(&fixtures)?;
+    let app = App::open(config(root.path())).await?;
+    fixture(&app, &fixtures).await?;
+    image::RgbImage::new(120, 80).save(fixtures.join("delayed-preview.png"))?;
+    let server = LocalServer::start(fixtures.clone()).await?;
+    let data = json!({"@context":"https://schema.org","@type":"VideoObject","name":"slow preview",
+        "duration":"PT4S","contentUrl":format!("{}/sample.mpd",server.url),"thumbnailUrl":format!("{}/delayed-preview.png",server.url)});
+    std::fs::write(
+        fixtures.join("delayed.html"),
+        format!(
+            "<html><title>slow preview</title><script type='application/ld+json'>{data}</script></html>"
+        ),
+    )?;
+    let ids:Vec<String>=serde_json::from_value(app.command("tasks.add",json!({"urls":[format!("{}/delayed.html",server.url)],"options":{"writeThumbnail":false,"encoder":"copy"}})).await?)?;
+    let result = async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|url| url.ends_with("delayed-preview.png"))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("no preview request")?;
+        let began = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            wait_for(&app, &ids, &["downloading"]),
+        )
+        .await
+        .context("waiting for an optional thumbnail blocked the download")??;
+        println!(
+            "Thumbnail still blocked, video downloading after {:?}",
+            began.elapsed()
+        );
+        server.delayed_preview.notify_one();
+        let completed = wait_for(&app, &ids, &["completed"]).await?;
+        ensure!(
+            completed[0].thumbnail.as_ref().is_some_and(|p| p.is_file()),
+            "late preview disappeared"
+        );
+        ensure!(app.metadata.available_permits() == 3);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    server.delayed_preview.notify_one();
+    app.shutdown().await?;
+    server.shutdown().await;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires installed native yt-dlp, FFmpeg and FFprobe"]
 async fn real_split_streams_queue_offline_restart_and_publication_recovery() -> Result<()> {
     let root = tempfile::tempdir()?;
     let fixtures = root.path().join("fixtures");

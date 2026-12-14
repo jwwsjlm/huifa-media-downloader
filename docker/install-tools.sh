@@ -19,7 +19,7 @@ for tool in yt-dlp qjs ffmpeg; do
   case "$tool" in
     yt-dlp) repository=yt-dlp/yt-dlp ;;
     qjs) repository=quickjs-ng/quickjs ;;
-    ffmpeg) repository=BtbN/FFmpeg-Builds ;;
+    ffmpeg) repository=FFmpeg-Builds/FFmpeg-Builds ;;
   esac
   test "$(jq -r --arg tool "$tool" '.tools[$tool].repository' "$lock")" = "$repository"
   url=$(jq -r --arg tool "$tool" --arg target "$target" '.tools[$tool].assets[$target].url' "$lock")

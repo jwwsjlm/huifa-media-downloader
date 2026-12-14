@@ -155,17 +155,7 @@ mod tests {
     #[ignore = "requires bundled yt-dlp and FFmpeg runtimes"]
     async fn asset_task_uses_frozen_site_cookies_without_downloading_media() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let tool_dir = std::env::var_os("HUIFA_TEST_TOOLS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-tools")
-            });
-        let app = App::open(crate::AppConfig {
-            data_dir: temp.path().join("data"),
-            download_dir: temp.path().join("downloads"),
-            tool_dir: Some(tool_dir),
-        })
-        .await?;
+        let app = App::open(crate::tests::native_config(temp.path(), "downloads")).await?;
         let fixture = temp.path().join("podcast.mp4");
         let cli: Vec<String> = [
             "-hide_banner",

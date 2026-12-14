@@ -3,6 +3,7 @@ name = "huifa-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -26,14 +27,19 @@ zip.workspace = true
 tar.workspace = true
 xz2.workspace = true
 futures-util = "0.3"
-argon2 = "0.5"
-rand_core = { version = "0.6", features = ["getrandom"] }
+argon2 = "0.6"
 subtle = "2"
 semver = "1"
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.30"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus"] }
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }

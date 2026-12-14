@@ -42,6 +42,14 @@ fn host_can_overlap(cores: usize, free: Option<u64>) -> bool {
     cores >= 8 && free.is_some_and(|bytes| bytes >= 8 * 1024 * 1024 * 1024)
 }
 
+fn processor_slots(cores: usize, free: Option<u64>, manual: u64) -> u32 {
+    if host_can_overlap(cores, free) && manual < cores as u64 {
+        1
+    } else {
+        2
+    }
+}
+
 pub(crate) fn analysis_threads(cores: usize, configured: Option<u64>) -> usize {
     configured
         .filter(|value| (1..=256).contains(value))
@@ -50,34 +58,12 @@ pub(crate) fn analysis_threads(cores: usize, configured: Option<u64>) -> usize {
 
 #[cfg(windows)]
 fn free_memory() -> Option<u64> {
-    #[repr(C)]
-    struct MemoryStatus {
-        length: u32,
-        load: u32,
-        total_physical: u64,
-        available_physical: u64,
-        total_page: u64,
-        available_page: u64,
-        total_virtual: u64,
-        available_virtual: u64,
-        extended: u64,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
-    }
-    let mut status = MemoryStatus {
-        length: std::mem::size_of::<MemoryStatus>() as u32,
-        load: 0,
-        total_physical: 0,
-        available_physical: 0,
-        total_page: 0,
-        available_page: 0,
-        total_virtual: 0,
-        available_virtual: 0,
-        extended: 0,
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
     };
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.available_physical)
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullAvailPhys)
 }
 
 #[cfg(not(windows))]
@@ -94,13 +80,11 @@ impl App {
     ) -> Result<OwnedSemaphorePermit> {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let manual = self.db.settings()?["analysisThreads"].as_u64().unwrap_or(0);
-        let overlap =
-            host_can_overlap(cores, free_memory()) && (manual == 0 || manual < cores as u64);
         self.task_permit_many(
             id,
             "processor",
             &self.processor,
-            if overlap { 1 } else { 2 },
+            processor_slots(cores, free_memory(), manual),
             cancel,
         )
         .await
@@ -265,10 +249,27 @@ mod tests {
     use super::*;
     #[test]
     fn overlap_requires_known_resources_above_both_limits() {
-        assert!(!host_can_overlap(7, Some(u64::MAX)));
-        assert!(!host_can_overlap(8, None));
-        assert!(!host_can_overlap(8, Some(8 * 1024 * 1024 * 1024 - 1)));
-        assert!(host_can_overlap(8, Some(8 * 1024 * 1024 * 1024)));
+        let min_bytes = 8 * 1024 * 1024 * 1024;
+        for cores in [1, 7, 8, 20, 256] {
+            for free in [
+                None,
+                Some(0),
+                Some(min_bytes - 1),
+                Some(min_bytes),
+                Some(u64::MAX),
+            ] {
+                for manual in [0, cores - 1, cores, cores + 1] {
+                    let slots = processor_slots(cores, free, manual as u64);
+                    let processor = Semaphore::new(2);
+                    let _first = processor.try_acquire_many(slots).unwrap();
+                    let second = processor.try_acquire_many(slots);
+                    assert_eq!(
+                        second.is_ok(),
+                        cores >= 8 && free >= Some(min_bytes) && manual < cores
+                    );
+                }
+            }
+        }
         for cores in [1, 2, 4, 8, 16, 128] {
             assert!((1..=8).contains(&analysis_threads(cores, None)));
             assert_eq!(
@@ -295,11 +296,7 @@ mod tests {
             let first = app.resource_permit(&task.id, "cpu", &cancel).await?;
             let waiting = app.resource_permit(&task.id, "cpu", &cancel);
             tokio::pin!(waiting);
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(1), &mut waiting)
-                    .await
-                    .is_err()
-            );
+            assert!(futures_util::poll!(&mut waiting).is_pending());
             cancel.cancel();
             assert!(waiting.await.is_err());
             drop(first);
@@ -333,34 +330,51 @@ mod tests {
         let task = crate::tests::paused_task(Default::default());
         app.db.insert_task(&task)?;
 
-        for gpu in [false, true] {
-            let full_scan = app
-                .resources
-                .threads
-                .clone()
-                .acquire_many_owned(app.resources.thread_count)
-                .await?;
-            let permit = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                app.encoder_probe_permit(&task.id, gpu, &CancellationToken::new()),
-            )
-            .await??;
-            assert_eq!(
-                app.resources.threads.available_permits(),
-                0,
-                "probe incorrectly consumed or released full-scan thread slots"
-            );
-            if gpu {
-                assert_eq!(app.resources.gpu.available_permits(), 0);
-            } else {
-                assert_eq!(app.resources.cpu.available_permits(), 0);
+        let resources = &app.resources;
+        let total = resources.thread_count;
+        for held in [0, total / 2, total] {
+            let scan = resources.threads.acquire_many(held).await?;
+            for (gpu, stage, capacity) in [(false, &resources.cpu, 1), (true, &resources.gpu, 2)] {
+                for release_first in [false, true] {
+                    let cancel = CancellationToken::new();
+                    let permit = tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        app.encoder_probe_permit(&task.id, gpu, &cancel),
+                    )
+                    .await??;
+                    assert_eq!(
+                        resources.threads.available_permits(),
+                        (total - held) as usize
+                    );
+                    assert_eq!(stage.available_permits(), 0);
+                    let waiting = app.encoder_probe_permit(&task.id, gpu, &cancel);
+                    tokio::pin!(waiting);
+                    assert!(futures_util::poll!(&mut waiting).is_pending());
+                    if release_first {
+                        drop(permit);
+                        cancel.cancel();
+                        assert!(waiting.await.is_err());
+                    } else {
+                        cancel.cancel();
+                        assert!(waiting.await.is_err());
+                        drop(permit);
+                    }
+                    assert_eq!(stage.available_permits(), capacity);
+                    assert_eq!(
+                        resources.threads.available_permits(),
+                        (total - held) as usize
+                    );
+                    assert!(
+                        app.queued_slots
+                            .lock()
+                            .unwrap()
+                            .values()
+                            .all(|q| q.is_empty())
+                    );
+                }
             }
-            drop(permit);
-            drop(full_scan);
-            assert_eq!(
-                app.resources.threads.available_permits(),
-                app.resources.thread_count as usize
-            );
+            drop(scan);
+            assert_eq!(resources.threads.available_permits(), total as usize);
         }
 
         app.shutdown().await

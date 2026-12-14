@@ -2,96 +2,97 @@
   "schemaVersion": 1,
   "tools": {
     "ffmpeg": {
-      "repository": "BtbN/FFmpeg-Builds",
-      "version": "autobuild-2026-02-28-12-59",
+      "repository": "FFmpeg-Builds/FFmpeg-Builds",
+      "version": "autobuild-2026-07-31-14-10",
       "assets": {
         "windows-x86_64": {
-          "name": "ffmpeg-n7.1.3-42-g39ee683e8f-win64-gpl-shared-7.1.zip",
-          "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-02-28-12-59/ffmpeg-n7.1.3-42-g39ee683e8f-win64-gpl-shared-7.1.zip",
-          "sha256": "091dd8f5f5b0909fbd0e915b48162cf1f6b1c8616dfe225218047a8b91236b7d"
+          "name": "ffmpeg-n7.1.5-12-g1fdbca85aa-win64-gpl-shared-7.1.zip",
+          "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n7.1.5-12-g1fdbca85aa-win64-gpl-shared-7.1.zip",
+          "sha256": "3e61e96b44bce30f0fad9fc31955be7fe4d6690d6a5a2b65c62494e262f8369e"
         },
         "linux-x86_64": {
-          "name": "ffmpeg-n7.1.3-42-g39ee683e8f-linux64-gpl-7.1.tar.xz",
-          "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-02-28-12-59/ffmpeg-n7.1.3-42-g39ee683e8f-linux64-gpl-7.1.tar.xz",
-          "sha256": "72f2b6d13e87c9bda02b07c6079b6c97457295b0ac940279d9d83a70c1ac163d"
+          "name": "ffmpeg-n7.1.5-12-g1fdbca85aa-linux64-gpl-7.1.tar.xz",
+          "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n7.1.5-12-g1fdbca85aa-linux64-gpl-7.1.tar.xz",
+          "sha256": "c1e6caf48923dd8e6bc5e54d51ba70c321175b8162ae9c414c392990e72f0e79"
         },
         "linux-aarch64": {
-          "name": "ffmpeg-n7.1.3-42-g39ee683e8f-linuxarm64-gpl-7.1.tar.xz",
-          "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-02-28-12-59/ffmpeg-n7.1.3-42-g39ee683e8f-linuxarm64-gpl-7.1.tar.xz",
-          "sha256": "269f7207e5f4fa1ab41e6de273a0cd6c74b9bf35cf685f70adae0d51750c2d7f"
+          "name": "ffmpeg-n7.1.5-12-g1fdbca85aa-linuxarm64-gpl-7.1.tar.xz",
+          "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n7.1.5-12-g1fdbca85aa-linuxarm64-gpl-7.1.tar.xz",
+          "sha256": "a9a50c5782ef5e45306d58d1a9a819015b472d8da30ab6a77f15f571c861a71b"
         },
         "windows-aarch64": {
-          "name": "ffmpeg-7.1.5-essentials-static-win-arm64.7z",
-          "url": "https://github.com/tordona/ffmpeg-win-arm64/releases/download/7.1.5/ffmpeg-7.1.5-essentials-static-win-arm64.7z",
-          "sha256": "4c4fcdf80824ca12368c998e5fbf7c368a72bdb2376e9517dbf335364d5de2d8",
+          "name": "ffmpeg-7.1.6-essentials-static-win-arm64.7z",
+          "url": "https://github.com/tordona/ffmpeg-win-arm64/releases/download/7.1.6/ffmpeg-7.1.6-essentials-static-win-arm64.7z",
+          "sha256": "2a123d3df10e25da071d74dae99299151f33fe0db334e1482c8ce9077ba00c58",
           "repository": "tordona/ffmpeg-win-arm64",
-          "version": "7.1.5"
+          "version": "7.1.6"
         },
         "darwin-x86_64": {
           "name": "ffmpeg-osx-x64",
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.0.3-1/ffmpeg-osx-x64",
-          "sha256": "b2ea2ac9b4cb060acb70874648f4c48863ab5c61d5c71dbfe3d65fd5292e40ef",
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-2/ffmpeg-osx-x64",
+          "sha256": "241c8d5718ceb8b6741887cc13b70cf2b07bf5393356407c83fafe798d0b0930",
           "repository": "shaka-project/static-ffmpeg-binaries",
-          "version": "n8.0.3-1"
+          "version": "n8.1.2-2"
         },
         "darwin-aarch64": {
           "name": "ffmpeg-osx-arm64",
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.0.3-1/ffmpeg-osx-arm64",
-          "sha256": "3ef8a1b1ff20b28f7b17ec0bf42105434b7997f4a02525f818e472e7baa86749",
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-1/ffmpeg-osx-arm64",
+          "sha256": "e7b9fcd97f95f333512d6e8b8ac24d9dbc08f189f36047695499bd7b57214b22",
           "repository": "shaka-project/static-ffmpeg-binaries",
-          "version": "n8.0.3-1"
+          "version": "n8.1.2-1"
         }
       }
     },
     "ffprobe": {
       "repository": "shaka-project/static-ffmpeg-binaries",
-      "version": "n8.0.3-1",
+      "version": "n8.1.2-2",
       "assets": {
         "darwin-x86_64": {
           "name": "ffprobe-osx-x64",
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.0.3-1/ffprobe-osx-x64",
-          "sha256": "72bb3454b9d63d1c1c597e459114f3f82251a859a27e6dc48f8179fa73c2170f"
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-2/ffprobe-osx-x64",
+          "sha256": "c5a93f563e7b3e27b73af99aaa1b06db4140c6ed2ae0e1baa2819f648b0dc87e"
         },
         "darwin-aarch64": {
           "name": "ffprobe-osx-arm64",
-          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.0.3-1/ffprobe-osx-arm64",
-          "sha256": "611aebc88eda026ef21418aeca45533959b8527dfcce3e28baa3e78daeaf4b82"
+          "url": "https://github.com/shaka-project/static-ffmpeg-binaries/releases/download/n8.1.2-1/ffprobe-osx-arm64",
+          "sha256": "ded4c698b8ff38d0bc1fd30fcc5e768dc46f58bc15a8dfd61f98615ba49cde5c",
+          "version": "n8.1.2-1"
         }
       }
     },
     "yt-dlp": {
       "repository": "yt-dlp/yt-dlp",
-      "version": "2026.12.06",
+      "version": "2026.12.12",
       "assets": {
         "windows-x86_64": {
           "name": "yt-dlp.exe",
-          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp.exe",
-          "sha256": "ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5"
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe",
+          "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6"
         },
         "linux-x86_64": {
           "name": "yt-dlp_linux",
-          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_linux",
-          "sha256": "babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046"
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux",
+          "sha256": "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a"
         },
         "linux-aarch64": {
           "name": "yt-dlp_linux_aarch64",
-          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_linux_aarch64",
-          "sha256": "08f4e51c5b8ed97db1a9ee4b0a30d4865472223f8ebb8684dc343f726e2cac31"
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux_aarch64",
+          "sha256": "13bfe554bc33a4c476a57f95484ddc3003a67d57381002ce2193005b84cbb81a"
         },
         "windows-aarch64": {
           "name": "yt-dlp_arm64.exe",
-          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_arm64.exe",
-          "sha256": "c573b573e0a12d6889ab9c39a96377026cfb31b50503499f9793cca69c0f6c82"
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_arm64.exe",
+          "sha256": "3d672ebda85418e572033f6239c9f93f1c93b0db4f85460a84e62333e3e2a229"
         },
         "darwin-x86_64": {
           "name": "yt-dlp_macos",
-          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_macos",
-          "sha256": "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417"
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_macos",
+          "sha256": "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619"
         },
         "darwin-aarch64": {
           "name": "yt-dlp_macos",
-          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_macos",
-          "sha256": "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417"
+          "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_macos",
+          "sha256": "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619"
         }
       }
     },
@@ -118,22 +119,22 @@
     },
     "deno": {
       "repository": "denoland/deno",
-      "version": "v2.9.8",
+      "version": "v2.9.9",
       "assets": {
         "windows-aarch64": {
           "name": "deno-aarch64-pc-windows-msvc.zip",
-          "url": "https://github.com/denoland/deno/releases/download/v2.9.8/deno-aarch64-pc-windows-msvc.zip",
-          "sha256": "b413b92b735b50c198e8fe3b85af1aa50e29d5f72e229aab701d132286e14cef"
+          "url": "https://github.com/denoland/deno/releases/download/v2.9.9/deno-aarch64-pc-windows-msvc.zip",
+          "sha256": "ff26a561821d20dde72a982a69d5db2dfc70cec75abdfdf620666f4f076d9d41"
         },
         "darwin-x86_64": {
           "name": "deno-x86_64-apple-darwin.zip",
-          "url": "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-apple-darwin.zip",
-          "sha256": "4b2f5edd2639b7470f034238b321d7002d8dfb4726d8558f52c17afac370eb2c"
+          "url": "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-apple-darwin.zip",
+          "sha256": "a9b39ef1fb1839eb3a5c37573f3967ce43be4ea0cc0592cacec7a924b2f9e6cb"
         },
         "darwin-aarch64": {
           "name": "deno-aarch64-apple-darwin.zip",
-          "url": "https://github.com/denoland/deno/releases/download/v2.9.8/deno-aarch64-apple-darwin.zip",
-          "sha256": "9f0bf660393da2eaff044cdc7444cb08c73f235849b61d224d825a194ce7c98e"
+          "url": "https://github.com/denoland/deno/releases/download/v2.9.9/deno-aarch64-apple-darwin.zip",
+          "sha256": "09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f"
         }
       }
     }

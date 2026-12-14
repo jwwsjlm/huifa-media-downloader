@@ -3,6 +3,7 @@ name = "huifa-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Huifa Media Downloader Rust desktop host"
 
 [lib]
@@ -26,25 +27,26 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-updater = "2"
-# Version 2.5 requires Rust 1.90; keep compatibility with the workspace's Rust 1.88.
-tauri-plugin-clipboard-manager = "=2.3.3"
-base64 = "0.22"
+tauri-plugin-clipboard-manager = "2.5"
+base64.workspace = true
 uuid.workspace = true
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+image.workspace = true
 tempfile.workspace = true
 sha2.workspace = true
+hex.workspace = true
 zip.workspace = true
 tokio-util.workspace = true
-minisign-verify = "0.2.5"
+minisign-verify = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+webview2-com = "0.39"
+# Must share the COM interface types used by Tauri and webview2-com.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-webkit2gtk = "=2.0.2"
-soup3 = "0.5"
+webkit2gtk = "3"
+soup3 = "0.9"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

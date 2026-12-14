@@ -121,64 +121,43 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn initialization_waits_for_and_retains_the_terminal_result() {
-        for result in [
-            Ok(()),
-            Err("Could not open the application database".into()),
-        ] {
-            let (initialization, sender) = Initialization::new();
-            assert!(!initialization.failed());
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(10), initialization.wait())
-                    .await
-                    .is_err()
-            );
-            sender.send(Some(result.clone())).unwrap();
-            assert_eq!(initialization.failed(), result.is_err());
-            assert_eq!(initialization.wait().await, result);
-            drop(sender);
-            assert_eq!(initialization.failed(), result.is_err());
-            assert_eq!(initialization.wait().await, result);
+    async fn early_and_late_waiters_agree_even_if_the_initializer_disconnects() {
+        for terminal in [Some(Ok(())), Some(Err("Database unavailable".into())), None] {
+            for early in [0, 1, 4, 8] {
+                let (initialization, sender) = Initialization::new();
+                let initialization = std::sync::Arc::new(initialization);
+                let mut readers = tokio::task::JoinSet::new();
+                let ready = std::sync::Arc::new(tokio::sync::Barrier::new(early + 1));
+                for _ in 0..early {
+                    let (init, ready) = (initialization.clone(), ready.clone());
+                    readers.spawn(async move {
+                        ready.wait().await;
+                        init.wait().await
+                    });
+                }
+                ready.wait().await;
+                tokio::task::yield_now().await;
+                assert!(!initialization.failed() && readers.try_join_next().is_none());
+                if let Some(result) = &terminal {
+                    sender.send(Some(result.clone())).unwrap();
+                    assert_eq!(initialization.failed(), result.is_err());
+                    assert_eq!(&initialization.wait().await, result);
+                }
+                drop(sender);
+                let expected = terminal.clone().unwrap_or_else(|| {
+                    Err("Application initialization stopped before completion".into())
+                });
+                assert_eq!(initialization.failed(), expected.is_err());
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    for _ in 0..early {
+                        assert_eq!(readers.join_next().await.unwrap().unwrap(), expected);
+                    }
+                    assert_eq!(initialization.wait().await, expected);
+                })
+                .await
+                .expect("a disconnected initializer must release all waiters");
+            }
         }
-    }
-
-    #[tokio::test]
-    async fn initialization_releases_every_concurrent_waiter() {
-        let (initialization, sender) = Initialization::new();
-        let initialization = std::sync::Arc::new(initialization);
-        let (entered, mut entries) = tokio::sync::mpsc::channel(8);
-        let mut waiters = Vec::new();
-        for _ in 0..8 {
-            let initialization = initialization.clone();
-            let entered = entered.clone();
-            waiters.push(tokio::spawn(async move {
-                entered.send(()).await.unwrap();
-                initialization.wait().await
-            }));
-        }
-        drop(entered);
-        for _ in 0..8 {
-            entries.recv().await.unwrap();
-        }
-        assert!(waiters.iter().all(|waiter| !waiter.is_finished()));
-        sender.send(Some(Ok(()))).unwrap();
-        for waiter in waiters {
-            assert_eq!(waiter.await.unwrap(), Ok(()));
-        }
-    }
-
-    #[tokio::test]
-    async fn initialization_reports_a_disconnected_initializer() {
-        let (initialization, sender) = Initialization::new();
-        drop(sender);
-        assert!(initialization.failed());
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), initialization.wait())
-            .await
-            .expect("A disconnected initializer must release its waiters");
-        assert_eq!(
-            result,
-            Err("Application initialization stopped before completion".into())
-        );
     }
 
     #[test]
@@ -192,22 +171,42 @@ mod tests {
     }
 
     #[test]
-    fn startup_report_keeps_cause_redacts_secrets_and_survives_invalid_data_path() {
-        let directory = tempfile::tempdir().unwrap();
-        let blocked = directory.path().join("data");
-        std::fs::write(&blocked, b"original data").unwrap();
-        let fallback = directory.path().join("fallback");
-        let path = write_report(
-            &[blocked.clone(), fallback.clone()],
-            "Could not initialize database: HTTP 403 https://example.test?token=secret",
-        )
-        .unwrap();
-        assert_eq!(path, fallback.join("startup-error.log"));
-        let report = std::fs::read_to_string(path).unwrap();
-        assert!(report.contains(env!("CARGO_PKG_VERSION")));
-        assert!(report.contains("Could not initialize database: HTTP 403"));
-        assert!(!report.contains("secret"));
-        assert_eq!(std::fs::read(blocked).unwrap(), b"original data");
-        assert!(write_report(&[directory.path().join("data/child")], "failure").is_none());
+    fn startup_reports_keep_the_cause_only_in_the_first_writable_directory() {
+        for blocked in 0u8..8 {
+            let root = tempfile::tempdir().unwrap();
+            let dirs = ["data", "local", "temp"].map(|name| root.path().join(name));
+            for (index, dir) in dirs.iter().enumerate() {
+                if blocked & (1 << index) != 0 {
+                    std::fs::write(dir, b"original data").unwrap();
+                }
+            }
+            let expected = dirs
+                .iter()
+                .find(|dir| !dir.is_file())
+                .map(|dir| dir.join("startup-error.log"));
+            for cause in [
+                "Could not initialize database: HTTP 403",
+                "Storage unavailable",
+                "窗口初始化失败",
+            ] {
+                let message = format!("{cause} https://example.test?token=secret");
+                let path = write_report(&dirs, &message);
+                assert_eq!(path, expected);
+                if let Some(path) = path {
+                    let report = std::fs::read_to_string(path).unwrap();
+                    assert!(report.contains(env!("CARGO_PKG_VERSION")) && report.contains(cause));
+                    assert!(!report.contains("secret"));
+                }
+                for (index, dir) in dirs.iter().enumerate() {
+                    assert_eq!(
+                        dir.join("startup-error.log").exists(),
+                        expected == Some(dir.join("startup-error.log"))
+                    );
+                    if blocked & (1 << index) != 0 {
+                        assert_eq!(std::fs::read(dir).unwrap(), b"original data");
+                    }
+                }
+            }
+        }
     }
 }

@@ -57,11 +57,11 @@ function verifyTrajectory(state: AppState, taskCount: number, eventCount: number
   expect(state.taskIds[taskCount - 1]).toBe(`perf-${taskCount - 1}`);
   for (let index = 0; index < ACTIVE_TASKS; index++) {
     const finalValue = 1 + eventCount / ACTIVE_TASKS;
-    expect(state.tasks[`perf-${index}`].progress).toBe(finalValue);
-    expect(state.tasks[`perf-${index}`].stageProgress).toBe(finalValue);
-    expect(state.tasks[`perf-${index}`].status).toBe('downloading');
+    expect(state.tasks.get(`perf-${index}`)!.progress).toBe(finalValue);
+    expect(state.tasks.get(`perf-${index}`)!.stageProgress).toBe(finalValue);
+    expect(state.tasks.get(`perf-${index}`)!.status).toBe('downloading');
   }
-  expect(state.tasks[`perf-${taskCount - 1}`].progress).toBe(100);
+  expect(state.tasks.get(`perf-${taskCount - 1}`)!.progress).toBe(100);
 }
 
 function output(record: Record<string, unknown>) {
