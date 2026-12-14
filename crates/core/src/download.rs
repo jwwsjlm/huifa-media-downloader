@@ -572,7 +572,9 @@ fn produced_stream(
         .filter_map(|s| serde_json::from_str::<String>(s).ok())
         .next_back()
     {
-        return Ok(path.into());
+        // Relative HU_FILE paths use the downloader's working directory.
+        // Absolute paths are unchanged. The caller checks canonical ownership.
+        return Ok(directory.join(path));
     }
     let stem = format!("source-{index}");
     let path = if live {
@@ -2499,6 +2501,24 @@ mod tests {
     }
 
     proptest::proptest! {
+        #[test]
+        fn reported_stream_resolves_to_the_same_track_for_relative_and_absolute_paths(
+            index in 0usize..16,
+            ext in proptest::sample::select(vec!["mp4", "m4a", "webm", "ts"]),
+        ) {
+            let directory = std::env::temp_dir().join("视频 cache");
+            let name = PathBuf::from(format!("source-{index}.{ext}"));
+            let expected = directory.join(&name);
+            for reported in [&name, &expected] {
+                let output = process::ProcessOutput {
+                    stdout: format!("HU_FILE:{}\n", serde_json::to_string(reported).unwrap()),
+                    stderr: String::new(),
+                };
+                let actual = produced_stream(output, &directory, index, false).unwrap();
+                proptest::prop_assert_eq!(&actual, &expected);
+            }
+        }
+
         #[test]
         fn native_retries_isolate_unverified_fragments_but_reuse_direct_partials(
             index in 0usize..16,
