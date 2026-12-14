@@ -414,15 +414,19 @@ function Downloads({ ids, failures, retrying, state, dispatch, options, changeQu
   const [visibleIds, setVisibleIds] = useState<string[]>([]);
   const availabilityIds = useMemo(() => [...new Set([...visibleIds, selected].map(id => state.mediaByTask[id]).filter(Boolean))], [visibleIds, selected, state.mediaByTask]);
   const { availability } = useMediaAvailability(availabilityIds);
-  const [savedSelection, setSelection] = useState<string[]>([]);
-  const primary = useRef(selected);
-  const selection = primary.current === selected ? savedSelection : ids.includes(selected) ? [selected] : [];
-  const selectInList = useCallback((id: string) => { primary.current = id; select(id); }, [select]);
+  const [selection, setSelection] = useState<string[]>([]);
+  const [listDetail, setListDetail] = useState(selected);
+  // Keep local navigation in the same render as the detail change. Only an
+  // external jump (e.g. a newly queued conversion) should replace the batch.
+  if (listDetail !== selected) {
+    setListDetail(selected);
+    setSelection(ids.includes(selected) ? [selected] : []);
+  }
+  const selectInList = useCallback((id: string) => { setListDetail(id); select(id); }, [select]);
   const closeDetail = useCallback(() => {
     selectInList('');
     (listPanel.current?.querySelector<HTMLElement>('[role=listbox]') ?? document.getElementById('task-search'))?.focus({ preventScroll: true });
   }, [selectInList]);
-  useEffect(() => { if (primary.current !== selected) { primary.current = selected; setSelection(ids.includes(selected) ? [selected] : []); } }, [selected, ids]);
   useEffect(() => { const visible = new Set(ids); setSelection(current => { const next = current.filter(id => visible.has(id)); return next.length === current.length ? current : next; }); }, [ids]);
   useEffect(() => { if (context && !ids.includes(context.id)) closeContext(); }, [context, ids, closeContext]);
   const hidden = useMemo(() => !ids.includes(selected), [ids, selected]);

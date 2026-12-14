@@ -1,7 +1,8 @@
+import { useLayoutEffect } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { AppProvider } from './state';
+import { AppProvider, useApp } from './state';
 import { makeSnapshot, makeTask } from './test-fixtures';
 import type { CoreEvent, Snapshot } from './types';
 
@@ -17,6 +18,44 @@ beforeEach(() => transport.command.mockReset());
 function install(snapshot: Snapshot) { transport.command.mockImplementation(async command => command === 'snapshot' ? snapshot : command === 'tools.check' ? [] : true); }
 
 describe('task list multiple selection', () => {
+  it('keeps batch selection empty when reviewing failures before the first passive effect', async () => {
+    const snapshot = makeSnapshot();
+    for (const task of snapshot.tasks) Object.assign(task, { status: 'failed', error: 'Network is unreachable' });
+    install(snapshot);
+    function ReviewOnArrival() {
+      const { state } = useApp();
+      useLayoutEffect(() => {
+        if (state.loaded) screen.getByRole('button', { name: 'Review failures (2)' }).click();
+      }, [state.loaded]);
+      return null;
+    }
+    render(<AppProvider><App /><ReviewOnArrival /></AppProvider>);
+    const detail = await screen.findByRole('complementary', { name: 'Task details' });
+    expect(within(detail).getByText('Alpha')).toBeTruthy();
+    const rows = within(screen.getByRole('listbox', { name: 'Download task list' }));
+    expect(rows.queryAllByRole('option', { selected: true })).toHaveLength(0);
+    expect((screen.getByRole('button', { name: 'Delete selected' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it.each([0, 1, 2, 3, 4, 5, 6, 7])('preserves batch subset %i through a full cycle of failures', async mask => {
+    const snapshot = makeSnapshot();
+    snapshot.tasks.push(makeTask('c', 'Gamma'));
+    for (const task of snapshot.tasks) Object.assign(task, { status: 'failed', error: 'Network is unreachable' });
+    install(snapshot);
+    render(<AppProvider><App /></AppProvider>);
+    const list = within(await screen.findByRole('listbox', { name: 'Download task list' }));
+    const expected = list.getAllByRole('option').filter((_, index) => mask & (1 << index));
+    for (const row of expected) fireEvent.click(row, { ctrlKey: true });
+    const visited = new Set<string>();
+    for (let step = 0; step < 3; ++step) {
+      fireEvent.click(screen.getByRole('button', { name: /^(Review failures|Next failure) \(3\)$/ }));
+      visited.add(list.getByRole('option', { current: true }).id);
+      expect(list.queryAllByRole('option', { selected: true })).toEqual(expected);
+      expect((screen.getByRole('button', { name: 'Delete selected' }) as HTMLButtonElement).disabled).toBe(!mask);
+    }
+    expect(visited.size).toBe(3);
+  });
+
   it('collapses task details without discarding a batch or stealing the next selection', async () => {
     install(makeSnapshot()); render(<AppProvider><App /></AppProvider>);
     const list = await screen.findByRole('listbox');
