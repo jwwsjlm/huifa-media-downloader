@@ -1,5 +1,8 @@
 import type { Translate } from './i18n';
 
+// A missing segment can end with "write to closed file" after the 404 retries.
+export const missingFragment = /fragment \d+ (?:not found|unavailable)|unable to download [^\r\n]*fragment|HTTP(?: Error)? (?:404|410)\b[^\r\n]{0,180}?\bRetrying fragment \d+\b/i;
+
 // The desktop host can flatten verbose diagnostics into a single line.
 export function diagnosticReason(message: string): string {
   return message.replace(/\[debug\][^\r\n]*/gi, line => {
@@ -58,11 +61,11 @@ export function explainError(message: string, t: Translate): string {
     [/not writable|Permission denied|Access is denied|read-only file system/i, '无法写入保存目录。请检查目录权限，或选择其他目录后重试。', 'The folder is not writable. Check its permissions or choose a different folder, then retry.'],
     [/HTTP(?: Error)? 429|too many requests/i, '来源网站限制了请求。请稍后重试，或在“下载与处理”把并发分片降至 1 或 2，增大请求间隔，保存后使用当前设置重试。', 'The source site has limited requests. Retry later or open Downloads, reduce concurrent fragments to 1 or 2 and increase the request delay. Save, then retry with current settings.'],
     [/HTTP(?: Error)? 401\b/i, '来源要求登录。请确认账号有访问权限，再使用当前设置重试。', 'The source requires sign-in. Confirm access, then retry with current settings.'],
+    [missingFragment, '来源缺少媒体分片，已停止保存。稍后点“重试下载”会从头下载未完成的音轨或画面，避免漏掉片段。若仍失败，请重新解析并选择其他格式。', 'A missing fragment stopped the download. Choose Retry download later to restart the unfinished track and avoid gaps. If it fails again, refresh the source and choose another format.'],
     [/HTTP(?: Error)? (?:404|410)\b/i, '链接已过期，或内容已被移除。请检查原页面，必要时重新获取链接。', 'The link may have expired or the content was removed. Check the original page and obtain a fresh link if needed.'],
     [/HTTP(?: Error)? 416\b/i, '来源不接受当前续传位置。请确认原文件是否已更换，再使用当前设置重试。', 'The server refused the resume position. Check whether the source changed, then retry with current settings.'],
     [/HTTP(?: Error)? 5\d\d\b/i, '来源服务暂时不可用。请稍后重试下载。', 'The source is temporarily unavailable. Retry the download later.'],
     [/Incomplete HTTP transfer|received fewer bytes|contenttooshorterror|incompleteread|bytes read, .* more expected/i, '连接中断，文件尚未收全。请检查网络后重试下载，已校验的分块会继续使用。', 'The transfer stopped before all bytes arrived. Check connectivity and retry to reuse verified blocks.'],
-    [/fragment .*?(?:not found|unavailable)|unable to download .*fragment/i, '来源缺少媒体分片，已停止保存。请稍后重试，或重新解析并选择其他格式。', 'A missing fragment stopped the download. Retry later or choose another format.'],
     [/Fresh cookies(?: \(not necessarily logged in\))? are needed/i, '来源网站需要较新的 Cookie，不一定需要登录。请在“网络与 Cookie”的登录浏览器中重新打开目标网页，等待 Cookie 自动同步后重新添加链接；若仍报错，可能是提取器或网站限制。', 'The source site needs fresh cookies, which do not necessarily require sign-in. Under Network, reopen the target webpage in the login browser, let cookies sync automatically, then add the link again. If it still fails, this may be an extractor or site limitation.'],
     [/confirm.*bot|sign[ -]?in|logged[ -]in|login required|authentication required/i, '来源网站要求登录或验证。请在“网络与 Cookie”打开浏览器登录，Cookie 会自动同步，再重新添加链接；已有任务保留原身份。', 'The source site requires sign-in or verification. Open browser sign-in under Network; cookies sync automatically. Add the link again; existing tasks keep their original credentials.'],
     [/HTTP(?: Error)? 403/i, '来源网站拒绝访问。请检查访问权限、Cookie 和下载代理；修改身份设置后需重新添加链接。', 'The source site refused access. Check permissions, cookies, and the download proxy; add the link again after changing credentials.'],

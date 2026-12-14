@@ -133,6 +133,12 @@ stream URLs; rejected URLs trigger at most one fresh extraction. Different sourc
 keep separate partial files to avoid mixing content. Older tasks without saved
 metadata may restart their transfer on first resume.
 
+If an on-demand HLS or DASH download stops because a segment is missing, choose
+**Retry download** once the source is available again. Resuming or retrying
+restarts the unfinished track to prevent gaps or repeated segments. Completed
+tracks can be reused if the source and format match. Compatible direct file
+downloads still resume from verified blocks.
+
 Download and processing queues run separately. **Move to front of queue** persists
 the order of pending downloads, live captures and processing without interrupting
 running work. Stage prefixes such as `2/6` show major workflow steps, not a fixed

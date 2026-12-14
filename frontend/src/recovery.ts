@@ -1,4 +1,4 @@
-import { diagnosticReason, explainError } from './errors';
+import { diagnosticReason, explainError, missingFragment } from './errors';
 import type { Translate } from './i18n';
 import type { Task } from './types';
 
@@ -45,9 +45,7 @@ export function recoveryFor(task: Stopped, t: Translate): Help | undefined {
       t('打开网络设置', 'Open network settings'));
   if (/HTTP(?: Error)? 416\b|selected format .*no longer available/i.test(raw) && media)
     return result(t('需要重新解析', 'Refresh the source'), 'retryCurrent', hint());
-  if (/fragment \d+ (?:not found|unavailable)|unable to download .*fragment/i.test(raw))
-    return result(t('缺少媒体分片', 'Missing media fragment'), 'retry',
-      t('来源缺少部分片段，已停止保存。稍后重试下载，仍然失败时可重新解析并选择其他格式。', 'A missing fragment stopped the download. Retry later or refresh the source and choose another format.'));
+  if (missingFragment.test(raw)) return result(t('缺少媒体分片', 'Missing media fragment'), 'retry', hint());
   if (/HTTP(?: Error)? (?:404|410)\b/i.test(raw)) return result(t('链接已失效', 'Link unavailable'), 'newLink', hint(), t('输入新链接', 'Enter a new link'));
   if (/HTTP(?: Error)? 5\d\d\b/i.test(raw))
     return result(t('来源暂不可用', 'Source temporarily unavailable'), 'retry', hint());

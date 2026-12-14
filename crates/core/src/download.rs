@@ -399,16 +399,16 @@ async fn retry_process<F: Future<Output = Result<process::ProcessOutput>>>(
             {
                 let seconds = if attempt == 0 { 1 } else { 3 };
                 if let Some(task) = task {
-                    let (phase, suffix) = if stream {
-                        ("stream download", " using saved partial files")
+                    let phase = if stream {
+                        "stream download"
                     } else {
-                        ("metadata request", "")
+                        "metadata request"
                     };
                     app.log_task(
                         &task.id,
                         "warning",
                         &format!(
-                            "Temporary {phase} failure; retry {}/2 in {seconds}s{suffix}",
+                            "Temporary {phase} failure; retry {}/2 in {seconds}s",
                             attempt + 1
                         ),
                     )?;
@@ -485,25 +485,66 @@ fn rejected_saved_stream(error: &anyhow::Error) -> bool {
         .any(|status| error.contains(status))
 }
 
+struct NativeOutput<'a> {
+    directory: &'a Path,
+    index: usize,
+    format: &'a Value,
+}
+
+impl NativeOutput<'_> {
+    fn prepare(&self, args: &mut Vec<String>) -> Result<Option<tempfile::TempDir>> {
+        let name = format!("source-{}.%(ext)s", self.index);
+        if matches!(text(self.format, "protocol"), "http" | "https")
+            && self.format["fragments"].is_null()
+            && self.format["fragment_base_url"].is_null()
+        {
+            args.extend([
+                "--output".into(),
+                self.directory.join(name).to_string_lossy().into(),
+            ]);
+            return Ok(None);
+        }
+
+        // Parallel fragment counters can advance ahead of the assembled .part.
+        // Keep completed tracks in place, but never append to unverified segments.
+        // yt-dlp ignores --paths for an absolute output template.
+        let scratch = tempfile::Builder::new()
+            .prefix(".frag-")
+            .tempdir_in(self.directory)?;
+        args.extend([
+            "--paths".into(),
+            format!("home:{}", self.directory.display()),
+            "--paths".into(),
+            format!("temp:{}", scratch.path().display()),
+            "--output".into(),
+            name,
+        ]);
+        Ok(Some(scratch))
+    }
+}
+
 async fn stream_process(
     app: &App,
     task: &Task,
     executable: &Path,
     args: &[String],
-    directory: &Path,
+    output: NativeOutput<'_>,
     cancel: &CancellationToken,
     callback: LineCallback,
 ) -> Result<process::ProcessOutput> {
     let log = app.raw_task_log(&task.id)?;
-    retry_process(app, Some(task), cancel, None, true, |_| {
+    retry_process(app, Some(task), cancel, None, true, |_| async {
+        let mut args = args.to_vec();
+        let _scratch = output.prepare(&mut args)?;
         process::run_logged(
             executable,
-            args,
-            Some(directory),
+            &args,
+            Some(output.directory),
             cancel,
             Some(callback.clone()),
             log.clone(),
         )
+        .await
     })
     .await
 }
@@ -1449,7 +1490,6 @@ pub(crate) async fn transfer(
                 if !grouped {
                     app.set_stage(&task.id, "downloading", &stage, None)?;
                 }
-                let output_template = directory.join(if live { format!("source-{index}.ts") } else { format!("source-{index}.%(ext)s") });
                 let lanes = track_budget(&task.options, paired, index);
                 let native = !live && !matches!(text(format, "protocol"), "rtmp" | "rtsp" | "m3u8");
                 let app_progress = app.clone();
@@ -1524,11 +1564,12 @@ pub(crate) async fn transfer(
                         lanes.to_string(),
                         "--format".into(),
                         text(format, "format_id").into(),
-                        "--output".into(),
-                        output_template.to_string_lossy().into(),
                     ]);
                     if !native {
+                        let name = if live { format!("source-{index}.ts") } else { format!("source-{index}.%(ext)s") };
                         args.extend([
+                            "--output".into(),
+                            directory.join(name).to_string_lossy().into(),
                             "--downloader".into(),
                             "ffmpeg".into(),
                             "--ffmpeg-location".into(),
@@ -1567,7 +1608,8 @@ pub(crate) async fn transfer(
                     let result = if let Some(finish) = &finish_capture {
                         process::run_capture(&executable, &args, directory, cancel, finish, Some(callback), app.raw_task_log(&task.id)?).await
                     } else if native {
-                        stream_process(app, task, &executable, &args, directory, cancel, callback).await
+                        let output = NativeOutput { directory, index, format };
+                        stream_process(app, task, &executable, &args, output, cancel, callback).await
                     } else {
                         process::run_logged(&executable, &args, Some(directory), cancel, Some(callback), app.raw_task_log(&task.id)?).await
                     };
@@ -2322,7 +2364,11 @@ impl App {
                             .await?
                             .context("Saved download metadata is missing")?;
                         if checkpoint.transfer_pending {
-                            self.log_task(id,"info","Downloading using saved stream URLs and any existing partial files")?;
+                            self.log_task(
+                                id,
+                                "info",
+                                "Downloading using saved stream URLs and compatible cached data",
+                            )?;
                             transfer(self, task, checkpoint.info, cancel).await
                         } else {
                             complete_assets(self, task, checkpoint, cancel).await
@@ -2453,6 +2499,39 @@ mod tests {
     }
 
     proptest::proptest! {
+        #[test]
+        fn native_retries_isolate_unverified_fragments_but_reuse_direct_partials(
+            index in 0usize..16,
+            protocol in proptest::sample::select(vec!["http", "https", "m3u8_native", "http_dash_segments", "ism"]),
+            manifest in 0u8..3,
+        ) {
+            let root = tempfile::tempdir().unwrap();
+            let mut format = json!({"protocol":protocol});
+            match manifest {
+                1 => format["fragments"] = json!([{"path":"init"}]),
+                2 => format["fragment_base_url"] = json!("https://example.org/"),
+                _ => (),
+            }
+            let output = NativeOutput { directory:root.path(), index, format:&format };
+            let (mut first, mut second) = (vec![], vec![]);
+            let a = output.prepare(&mut first).unwrap();
+            let b = output.prepare(&mut second).unwrap();
+            let name = format!("source-{index}.%(ext)s");
+            if manifest == 0 && matches!(protocol, "http" | "https") {
+                proptest::prop_assert!(a.is_none() && b.is_none());
+                proptest::prop_assert_eq!(first, second.clone());
+                proptest::prop_assert_eq!(Path::new(second.last().unwrap()), root.path().join(name));
+            } else {
+                let (a, b) = (a.unwrap(), b.unwrap());
+                proptest::prop_assert_ne!(a.path(), b.path());
+                for (args, dir) in [(first, a), (second, b)] {
+                    let home = format!("home:{}", root.path().display());
+                    let scratch = format!("temp:{}", dir.path().display());
+                    proptest::prop_assert_eq!(args, ["--paths", &home, "--paths", &scratch, "--output", &name]);
+                }
+            }
+        }
+
         #[test]
         fn pause_always_reports_the_verified_bytes_even_during_progress_throttling(
             committed in 0u64..8192,
@@ -3697,7 +3776,11 @@ mod tests {
                 &task,
                 &executable,
                 &args,
-                root.path(),
+                NativeOutput {
+                    directory: root.path(),
+                    index: 0,
+                    format: &Value::Null,
+                },
                 &cancel,
                 Arc::new(|_, _| {}),
             );

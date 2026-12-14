@@ -1440,6 +1440,28 @@ async fn real_hls_missing_fragment_never_publishes_truncated_video_and_retry_rec
         error.to_lowercase().contains("fragment"),
         "Missing actionable fragment error: {error}"
     );
+    // A parallel download can record segment 2 before writing it to the
+    // assembled file. Make that stale cache deterministic on every platform.
+    let sources = app
+        .config
+        .data_dir
+        .join("tasks")
+        .join(&task.id)
+        .join("sources");
+    let cache = std::fs::read_dir(sources)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .context("Missing transfer directory")?;
+    std::fs::copy(
+        segment.with_file_name("movie0.ts"),
+        cache.join("source-0.mp4.part"),
+    )?;
+    std::fs::write(
+        cache.join("source-0.mp4.ytdl"),
+        r#"{"downloader":{"current_fragment":{"index":2},"fragment_count":4}}"#,
+    )?;
+    server.requests.lock().unwrap().clear();
     std::fs::rename(delayed, segment)?;
     app.command("tasks.retry", json!({"id":task.id})).await?;
     let done = wait_for(&app, &ids, &["completed"]).await?;
@@ -1473,6 +1495,15 @@ async fn real_hls_missing_fragment_never_publishes_truncated_video_and_retry_rec
         "Unexpected decoded frame count: {:?}",
         probe.stdout
     );
+    {
+        let requests = server.requests.lock().unwrap();
+        for i in 0..4 {
+            ensure!(
+                requests.contains(&format!("/movie{i}.ts")),
+                "Retry skipped segment {i}: {requests:?}"
+            );
+        }
+    }
     app.shutdown().await
 }
 

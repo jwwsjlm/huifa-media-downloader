@@ -696,6 +696,7 @@ describe('live interface stability', () => {
     ['failed', 'HTTP Error 403: Forbidden', 'Access denied', 'Open network settings', 'Network & cookies'],
     ['failed', 'HTTP Error 429: Too Many Requests', 'Too many requests', 'Adjust download settings', 'Downloads'],
     ['failed', 'HTTP Error 404: Not found. Giving up after 10 retries. ERROR: fragment 2 not found, unable to continue', 'Missing media fragment', 'Retry download', 'tasks.retry'],
+    ['failed', '[download] Got error: HTTP Error 404: File not found. Retrying fragment 2 (10/10)...\nERROR: write to closed file', 'Missing media fragment', 'Retry download', 'tasks.retry'],
     ['failed', 'HTTP Error 503. Retry after 90 seconds. Verified blocks were kept', 'Source temporarily unavailable', 'Retry download', 'tasks.retry'],
     ['processing_failed', 'No space left on device', 'Storage unavailable', 'Check storage', 'Downloads'],
     ['failed', 'No such option: --progress-delta', 'Check the downloader', 'Open tools', 'Tools & updates'],
@@ -714,7 +715,7 @@ describe('live interface stability', () => {
     expect(recovery.getByText(title)).toBeTruthy();
     if (title === 'Processing stopped') expect(recovery.getByText(/without downloading again/)).toBeTruthy();
     if (title === 'Connection interrupted') expect(recovery.getByText(/resume/)).toBeTruthy();
-    if (title === 'Missing media fragment') expect(recovery.getByText(/missing fragment/i)).toBeTruthy();
+    if (title === 'Missing media fragment') expect(recovery.getByText(/restart the unfinished track/i)).toBeTruthy();
     if (error.includes('Retry after 90')) expect(recovery.getByText(/90 seconds/)).toBeTruthy();
     const primary = recovery.getByRole('button', { name: label });
     expect(primary.classList.contains('primary')).toBe(true);
